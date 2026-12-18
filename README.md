@@ -1,0 +1,350 @@
+# salesforce-cdc-sync
+
+[![CI](https://github.com/akolit/salesforce-cdc-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/akolit/salesforce-cdc-sync/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Keep a copy of your Salesforce records in your own database, updated within
+seconds of each change.
+
+`sfsync` subscribes to Salesforce **Change Data Capture** (or your own platform
+events) through the **Pub/Sub API** (gRPC) and writes every create, update,
+delete and undelete into one table per object. PostgreSQL is the built-in
+target; the target is a plug-in, so other databases can be added
+([docs/sinks.md](docs/sinks.md)).
+
+* **Near real time**: changes usually land within a few seconds.
+* **Exactly-once effect**: each batch of rows and its replay position commit in
+  one transaction, and rows only move forward in time, so restarts, replays and
+  overlaps never lose or corrupt data.
+* **Self-healing**: gap events, overflow events, diff-encoded text fields and
+  outages longer than the 72-hour retention are repaired automatically through
+  the REST API, plus a nightly reconcile as a safety net.
+* **Zero schema work**: tables and columns are created from Salesforce
+  `describe`; new fields become new columns.
+* **Small**: one Python process, no Kafka, no middleware. Runs in Docker, on a
+  VM with systemd, or on a laptop.
+
+> Not affiliated with or endorsed by Salesforce. "Salesforce" is a trademark of
+> Salesforce, Inc.
+
+## Contents
+
+* [How it works](#how-it-works)
+* [What you need](#what-you-need)
+* [Salesforce setup](#salesforce-setup) (full guide: [docs/salesforce-setup.md](docs/salesforce-setup.md))
+* [Install](#install)
+* [Configure](#configure)
+* [Commands](#commands)
+* [Going live](#going-live)
+* [Tables](#tables)
+* [Limits it consumes](#limits-it-consumes)
+* [Gap and overflow handling](#gap-and-overflow-handling)
+* [Monitoring](#monitoring)
+* [Known limitations](#known-limitations)
+* [Contributing](#contributing)
+
+## How it works
+
+```
+ Salesforce                                sfsync                                  Your database
+ ──────────                                ──────                                  ─────────────
+ record change ─► Change Data Capture ──►  Pub/Sub API stream per topic  ──────►  one table per object
+                  (events kept 72 h)       decode Avro, map to row changes        + checkpoint, same transaction
+ REST API ◄──────────────────────────────  re-reads for gaps, overflows, bootstrap
+```
+
+1. Salesforce publishes a change event for every change to the objects you
+   select for CDC.
+2. `sfsync run` keeps one gRPC stream open per topic and receives events as
+   they happen (up to 100 per batch).
+3. Each event is decoded and turned into an upsert or delete. Updates carry only
+   the changed fields, so only those columns are written.
+4. The batch and the stream position (replay Id) commit together. After a
+   restart the stream resumes exactly where it stopped.
+5. When an event cannot carry the data (gap or overflow events, more than 72
+   hours of downtime), the record or object is re-read through the REST API.
+
+Details: [docs/how-it-works.md](docs/how-it-works.md).
+
+## What you need
+
+| | |
+| --- | --- |
+| **Salesforce** | Enterprise, Performance, Unlimited or Developer edition (API access). Change Data Capture is included; see [limits](#limits-it-consumes) for volumes |
+| **A Salesforce admin** | For a one-time setup: integration user, External Client App, CDC object selection |
+| **Python 3.11+** | Or Docker |
+| **A target database** | PostgreSQL 12+ (tested on 16). The user needs `CREATE` on the database (to create the schema) or on an existing schema |
+| **Network** | Outbound HTTPS to your My Domain (`*.my.salesforce.com`) and outbound TCP **7443** to `api.pubsub.salesforce.com`. Nothing inbound |
+
+## Salesforce setup
+
+A short version of [docs/salesforce-setup.md](docs/salesforce-setup.md), which
+has the click paths and the reasons:
+
+1. **Integration user**: create a dedicated user (the *Salesforce Integration*
+   license with the *Minimum Access - API Only Integrations* profile is enough
+   for most objects).
+2. **Permissions** (permission set on that user):
+   * **API Enabled**.
+   * **Read** and **View All Records** on every object you sync. CDC ignores
+     sharing, but only delivers events for objects the user can *view all*.
+   * **Field-level read access** on every field you want. Fields the user cannot
+     read are silently missing from events and REST reads; `sfsync check` lists
+     them.
+   * **View All Users** if you sync `User`; **View All Data** for objects with no
+     View All option (Task, Event).
+3. **External Client App** (Setup → External Client App Manager → New): enable
+   OAuth with the `api` scope, tick **Enable Client Credentials Flow**, then on
+   the **Policies** tab set **Run As** to the integration user. Copy the
+   consumer key and secret.
+4. **Session settings**: "Lock sessions to the IP address from which they
+   originated" must be off.
+5. **Enable CDC** on the objects you need:
+   * *Default channel*: Setup → Integrations → **Change Data Capture** → add the
+     objects to *Selected Entities*. Topics are `/data/AccountChangeEvent`,
+     `/data/Invoice__ChangeEvent` (custom objects), one per object.
+   * *Custom channel*: one topic such as `/data/Mirror__chn` carrying several
+     objects. Created with the Metadata or Tooling API (no Setup UI); see the guide.
+6. **Find your topics**: `sfsync discover` lists every CDC topic and custom
+   platform event the integration user can see, ready for `config.yaml`. In the
+   Developer Console (Tooling API) you can also run
+   `SELECT DeveloperName, EventChannel, SelectedEntity FROM PlatformEventChannelMember`.
+
+## Install
+
+**With pip** (Python 3.11+):
+
+```bash
+git clone https://github.com/akolit/salesforce-cdc-sync.git
+cd salesforce-cdc-sync
+python -m venv .venv && . .venv/bin/activate
+pip install .
+sfsync --help
+```
+
+**With Docker**:
+
+```bash
+docker build -t sfsync .
+docker run --rm --env-file .env -v "$PWD/config.yaml:/config/config.yaml:ro" sfsync check
+```
+
+`deploy/docker-compose.yml` starts PostgreSQL and the sync together for a local
+trial; `deploy/sfsync.service` is a systemd unit for a VM.
+
+## Configure
+
+```bash
+cp config.example.yaml config.yaml
+cp .env.example .env          # then fill in the secrets
+```
+
+Secrets stay in the environment; `config.yaml` refers to them as `${VAR}` or
+`${VAR:-default}`:
+
+```bash
+export SF_LOGIN_URL=https://your-domain.my.salesforce.com   # sandbox: https://your-domain--uat.sandbox.my.salesforce.com
+export SF_CLIENT_ID=...          # External Client App consumer key
+export SF_CLIENT_SECRET=...      # consumer secret
+export DATABASE_URL=postgresql://sfsync:password@db-host:5432/mirror
+```
+
+The main sections of `config.yaml` ([full example](config.example.yaml)):
+
+```yaml
+salesforce:
+  login_url: ${SF_LOGIN_URL}
+  auth: client_credentials          # or jwt
+  client_id: ${SF_CLIENT_ID}
+  client_secret: ${SF_CLIENT_SECRET}
+  api_version: "62.0"
+
+target:
+  type: postgres                    # the sink; see docs/sinks.md
+  dsn: ${DATABASE_URL}
+  schema: salesforce
+
+sync:
+  delete_mode: soft                 # soft: keep deleted rows flagged | hard: delete them
+  reconcile_interval_hours: 24      # nightly safety net (0 = off)
+
+topics:
+  - name: /data/AccountChangeEvent  # standard channel: one object per topic
+    type: cdc
+  - name: /data/Mirror__chn         # custom channel: list its objects
+    type: cdc
+    objects: [Contact, Opportunity, Invoice__c]
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `salesforce.auth` | `client_credentials` | `jwt` uses `username` + `private_key_file` instead of a secret |
+| `salesforce.api_version` | `62.0` | REST API version for describe/query |
+| `target.type` | `postgres` | Which sink writes the data |
+| `target.schema` | `salesforce` | Schema for mirror and service tables |
+| `sync.batch_size` | `100` | Events per request (Pub/Sub API max 100) |
+| `sync.delete_mode` | `soft` | `soft` sets `_sf_deleted = true`; `hard` deletes the row |
+| `sync.keep_event_log` | `false` | Also store every raw event in `sf_event_log` (contains record data) |
+| `sync.reconcile_interval_hours` / `reconcile_window_hours` | `24` / `26` | Built-in scheduled re-read of recently modified rows |
+| `sync.overflow_lookback_seconds` | `300` | Safety margin for overflow and catch-up re-reads |
+| `sync.poison_after_failures` / `poison_after_seconds` | `5` / `600` | When a failing batch is split and bad events dead-lettered |
+| `sync.stall_timeout_seconds` | `900` | Reconnect if the server sends nothing at all for this long |
+| `sync.tables` | `{}` | Table name overrides, e.g. `{Account: accounts}` |
+| `topics[].objects` | derived | Objects on a custom channel (required for custom channels) |
+
+Platform event topics (`type: platform_event`) take a field mapping; see the
+commented example in [config.example.yaml](config.example.yaml).
+
+## Commands
+
+All commands take `--config path/to/config.yaml` (default `config.yaml`) and
+`--log-level`.
+
+| Command | What it does |
+| --- | --- |
+| `sfsync discover` | Lists the org's CDC topics and custom platform events with their fields, so you know what to put in `config.yaml` |
+| `sfsync check` | Logs in, checks each topic can be subscribed, downloads its schema, lists object fields missing from the events (usually field access), checks the target |
+| `sfsync init-db` | Creates the schema and service tables (`run` and `bootstrap` also do this) |
+| `sfsync run` | Streams all topics until stopped (SIGTERM/Ctrl-C). Takes a lock per topic, so a second copy waits as a hot standby |
+| `sfsync bootstrap --object Account` / `--all` | Loads every existing row (deleted ones too) through REST `queryAll` |
+| `sfsync reconcile --since 26h` | Re-reads rows modified in the window (`30m`, `26h`, `3d` or an ISO timestamp) and fixes any drift |
+
+## Going live
+
+```bash
+sfsync discover                # 1. find the topics, edit config.yaml
+sfsync check                   # 2. login, topics, field access, database
+sfsync run &                   # 3. start streaming FIRST...
+sfsync bootstrap --all         # 4. ...then load existing rows
+```
+
+Starting the stream before the bootstrap means no change can slip between the
+two; the version guard makes the overlap harmless. Run **one active copy per
+topic** (extra copies just wait on the lock). Use Docker's `restart: always` or
+systemd `Restart=always`: the process exits non-zero when something it cannot
+recover from happens.
+
+Sandbox and production need separate configs and separate target schemas or
+databases: replay Ids are only valid in the org that issued them.
+
+## Tables
+
+Each object gets `<schema>.<object name lower-cased>` (`salesforce.account`,
+`salesforce.invoice__c`):
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Salesforce record Id (18 characters), primary key |
+| one column per field | Lower-cased API name: `name`, `billingcity`, `my_field__c`. Types from `describe` (numbers → `numeric`, dates → `date`/`timestamptz`, checkboxes → `boolean`, everything else → `text`) |
+| `_sf_deleted` | `true` once deleted in Salesforce (`delete_mode: soft`) |
+| `_sf_version_ts` | Commit time of the last change applied |
+| `_sf_replay_id` | Replay Id of the event that wrote the row (null when written from REST) |
+| `_sf_synced_at` | When sfsync last wrote the row |
+
+Service tables in the same schema:
+
+| Table | Purpose |
+| --- | --- |
+| `sf_sync_checkpoint` | One row per topic: replay Id, time of the last event, event count, last update |
+| `sf_repair_queue` | Pending whole-object re-reads (overflow, expired position, dead letters, scheduled reconcile) |
+| `sf_dead_letter` | Events that kept failing. Should stay empty: alert on any row |
+| `sf_event_log` | Raw events, only with `keep_event_log: true` |
+
+## Limits it consumes
+
+sfsync uses two separate Salesforce allocations:
+
+**1. Event delivery allocation (the one to watch).** Every event delivered to a
+subscriber over the Pub/Sub API counts, per subscriber: two copies of sfsync
+consuming the same topic (not a standby, which receives nothing) count twice.
+Default rolling 24-hour allocation for CDC:
+
+| Edition | Events delivered per 24 h |
+| --- | --- |
+| Developer | 10,000 |
+| Enterprise | 25,000 |
+| Performance / Unlimited | 50,000 |
+| With the CDC add-on license | +100,000 per day (≈3 million per month), and no limit on selected objects |
+
+Without the add-on you can also select at most **5 objects** for CDC. A mass
+update of 100,000 records is 100,000 events, so for busy orgs the add-on (or the
+Platform Events add-on, which some orgs already have) is usually needed. Check
+usage with the REST `limits` resource (`DailyDeliveredPlatformEvents`). See
+[Change Data Capture Allocations](https://developer.salesforce.com/docs/platform/change-data-capture/guide/cdc-allocations.html).
+
+**2. Daily API requests (usually small).** The REST API is used for logins,
+`describe`, re-reads of gap/diff records (batched, up to 2,000 Ids per call),
+overflow and catch-up re-reads, the nightly reconcile and `bootstrap` (one call
+per 2,000 rows). Steady-state streaming uses only a handful of REST calls per
+hour. A full `bootstrap` of a 10-million-row object is ~5,000 calls.
+
+Other limits worth knowing:
+
+* **Retention**: events are kept 72 hours. Longer outages are caught up by
+  re-reading changed rows (automatic).
+* **Pub/Sub API**: at most 100 events per fetch request; streams are closed by
+  Salesforce after a period without a pending request (sfsync always keeps one
+  pending) and send a keepalive every ~270 s.
+* **Field access changes** take up to 10 minutes to affect a running stream.
+
+## Gap and overflow handling
+
+| Event | Cause | What sfsync does |
+| --- | --- | --- |
+| `GAP_CREATE` / `GAP_UPDATE` / `GAP_DELETE` / `GAP_UNDELETE` | Salesforce could not capture the field values (e.g. internal or direct database changes) | Re-reads those records through REST in the same batch; records that no longer exist are marked deleted |
+| `GAP_OVERFLOW` | A single transaction changed more than 100,000 records | Queues a background re-read of the object's rows modified since the event (minus `overflow_lookback_seconds`) |
+| Field in `diffFields` | Large text fields sent as a diff | Re-reads the record |
+| Replay Id rejected | Down more than 72 hours, or sandbox refreshed | Re-subscribes from the latest event and re-reads every object of the topic since the last checkpoint |
+
+Re-reads are queued in `sf_repair_queue` in the same transaction as the
+checkpoint, so a crash never loses one; failures back off up to an hour.
+Details and the full failure table: [docs/how-it-works.md](docs/how-it-works.md).
+
+## Monitoring
+
+[`deploy/monitoring.sql`](deploy/monitoring.sql) has ready queries. The key
+alerts:
+
+* `now() - updated_at` in `sf_sync_checkpoint` above 15 minutes: the stream is
+  stuck (keepalives refresh it every ~270 s even when idle).
+* Any row in `sf_dead_letter`.
+* Rows in `sf_repair_queue` with `attempts > 3`.
+* Event delivery usage near the allocation (Salesforce side).
+
+## Known limitations
+
+* **Formula and roll-up summary fields are not in change events.** They are
+  filled by `bootstrap` and the nightly reconcile only, so they can be up to a
+  day stale. Compute them in a view if you need them live.
+* **Fields the integration user cannot read are silently missing.** Run
+  `sfsync check` after any permission change.
+* **Large initial loads use the REST API**, not Bulk API 2.0. Objects with tens
+  of millions of rows load slowly and consume API requests; Bulk API support is
+  not built yet.
+* **No column type migrations.** If a field's type changes in Salesforce, the
+  affected events go to `sf_dead_letter` until the column is altered by hand.
+  Deleted fields keep their column.
+* **Blob fields** (`base64`, e.g. attachment bodies) are not synced; compound
+  fields (addresses, geolocations) are stored as their component columns.
+* **One process, one stream per topic.** Each topic is applied sequentially;
+  spread very busy objects across separate topics if one stream cannot keep up.
+* **Records purged from the recycle bin during an outage longer than 72 hours**
+  are not detected: the catch-up re-read only finds rows that still exist.
+* **PostgreSQL is the only built-in target.** Others can be added as sinks
+  ([docs/sinks.md](docs/sinks.md)).
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Tests run without a Salesforce org (a fake Pub/Sub server is included):
+
+```bash
+pip install -e '.[dev]'
+pytest                                                          # unit tests
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/test pytest   # + PostgreSQL and end-to-end
+```
+
+## License
+
+[MIT](LICENSE). `proto/pubsub_api.proto` is from
+[developerforce/pub-sub-api](https://github.com/developerforce/pub-sub-api) (CC0-1.0).

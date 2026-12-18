@@ -1,0 +1,14 @@
+# systemd unit for a VM install: pip install . into /opt/sfsync/venv
+[Unit]
+Description=Salesforce CDC sync (sfsync)
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/sfsync/sfsync.env
+ExecStart=/opt/sfsync/venv/bin/sfsync --config /etc/sfsync/config.yaml run
+Restart=always
+RestartSec=5
+User=sfsync
+
+[Install]
+WantedBy=multi-user.target

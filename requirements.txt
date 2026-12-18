@@ -1,0 +1,7 @@
+grpcio>=1.86.1
+protobuf>=7.35
+fastavro>=1.9
+requests>=2.31
+psycopg[binary]>=3.1
+PyYAML>=6.0
+PyJWT[crypto]>=2.8

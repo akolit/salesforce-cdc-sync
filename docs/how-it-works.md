@@ -1,0 +1,90 @@
+# How it works
+
+```
+Salesforce                                   sfsync                                  Target (PostgreSQL)
+──────────                                   ──────                                  ───────────────────
+record change ──► Change Data Capture        one gRPC stream per topic                mirror table per object
+                  event bus (72 h)  ──────►  Pub/Sub API Subscribe  ──decode Avro──►  + checkpoint per topic
+                                             (flow control, 100/request)              (same transaction)
+REST API (describe, query, retrieve) ◄────── gap / overflow / bootstrap re-reads
+```
+
+1. **Login** with the OAuth client credentials (or JWT) flow. The Pub/Sub API
+   needs the access token, the instance URL and the org Id on every call; tokens
+   are refreshed when rejected.
+2. **Subscribe** to each configured topic over gRPC (`api.pubsub.salesforce.com:7443`),
+   resuming after the stored replay Id, or from the latest event on first start.
+   The client keeps one request for up to 100 events outstanding, so Salesforce
+   pushes events as soon as they happen.
+3. **Decode** each event with its Avro schema (fetched once per schema Id and cached).
+4. **Turn events into row changes** (table below) and apply them, together with
+   the new replay Id, in **one database transaction**.
+5. A **background repairer** handles whole-object re-reads (overflow events,
+   expired replay positions, dead-lettered events and the nightly reconcile) on
+   its own connection, so a long re-read never blocks the stream.
+
+## Events to rows
+
+| Event | Action |
+| --- | --- |
+| CDC `CREATE`, `UNDELETE` | Upsert all non-null fields |
+| CDC `UPDATE` | Update only the fields in `changedFields` (nulls come from `nulledFields`). Compound fields are flattened (`BillingAddress.City` → `billingcity`). If the row was never seen, the full record is read through REST |
+| CDC `DELETE` | Mark deleted (`_sf_deleted = true`), or delete the row with `delete_mode: hard` |
+| Merged events (several record Ids) | Applied to each record |
+| Field listed in `diffFields` (large text sent as a diff) | The record is re-read through REST |
+| Platform event | Mapping from `config.yaml`: record Id field, operation field, then values from a field map, a JSON field, or a REST re-read |
+
+## Ordering and idempotency
+
+Every row stores `_sf_version_ts`, the commit time of the change that wrote it.
+A write only lands if it is at least as new as the row. That makes it safe to:
+
+* replay a batch after a crash (the checkpoint did not move, so the batch comes again),
+* run `bootstrap` while streaming (older REST rows never overwrite newer events),
+* re-read records at any time (`reconcile`).
+
+## Gap and overflow events
+
+Salesforce sometimes cannot generate a normal change event and sends a
+placeholder instead:
+
+| Header `changeType` | Meaning | What sfsync does |
+| --- | --- | --- |
+| `GAP_CREATE`, `GAP_UPDATE`, `GAP_DELETE`, `GAP_UNDELETE` | The change happened but its field values could not be captured (e.g. a change made directly in the database by Salesforce, or an internal error) | Re-reads the listed records through REST (batched, before the transaction opens). Records that no longer exist are marked deleted |
+| `GAP_OVERFLOW` | More than 100,000 changes in one transaction (e.g. a mass update); no per-record events follow | Queues a background re-read of every row of that object modified since the event's commit time minus `overflow_lookback_seconds` |
+
+Queued re-reads live in `sf_repair_queue`, written in the same transaction as
+the checkpoint, so a restart never loses one. Several requests for the same
+object merge into the earliest start time. Failures (e.g. API limit reached)
+back off exponentially up to one hour.
+
+## Failure handling
+
+| Failure | Behaviour |
+| --- | --- |
+| Service stopped < 72 h | Resumes after the stored replay Id; nothing is lost |
+| Stopped > 72 h, or sandbox refreshed | Salesforce rejects the replay Id. sfsync re-subscribes from the latest event and queues a re-read of every object of the topic since the last checkpoint |
+| A batch keeps failing (bad data, type drift) | Retried with backoff. After `poison_after_failures` attempts over `poison_after_seconds`, the batch is applied event by event; events that still fail go to `sf_dead_letter` and their object is queued for a re-read |
+| Target database restart or failover | Reconnects, takes the topic lock again, resumes from the checkpoint |
+| Lock connection lost | Stops writing at once and returns to standby, so two copies never write together |
+| Server silent for `stall_timeout_seconds` | Reconnects (Salesforce normally sends a keepalive every 270 s) |
+| Token expired | Logs in again and reconnects |
+| Field deleted or access removed in Salesforce | Refreshes `describe` and retries the read without it |
+| A subscriber thread dies | The process exits with code 1 so Docker/systemd restarts it |
+
+## The nightly reconcile
+
+CDC is reliable, but not everything changes through it (formula fields, some
+system updates, field access granted later). Every `reconcile_interval_hours`
+(default 24) the repairer re-reads rows whose `SystemModstamp` falls in the last
+`reconcile_window_hours` (default 26) and applies them through the same version
+guard. `sfsync reconcile --since 3d` does the same on demand.
+
+## Schema evolution
+
+* A new object gets a new table on its first event or read.
+* A new field gets a new column (`ALTER TABLE ... ADD COLUMN`) with a type from
+  `describe`.
+* Deleted fields keep their column (no data is dropped).
+* A field whose type changes in Salesforce is not migrated: the event fails,
+  ends up in `sf_dead_letter`, and the column needs a manual `ALTER`.
