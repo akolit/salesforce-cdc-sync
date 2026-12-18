@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "salesforce-cdc-sync"
+version = "0.1.0"
+description = "Mirror Salesforce records into a database in near real time using Change Data Capture and the Pub/Sub API"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["salesforce", "change-data-capture", "cdc", "pub-sub-api", "grpc", "postgresql", "etl"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Topic :: Database",
+]
+requires-python = ">=3.11"
+dependencies = [
+  "grpcio>=1.86.1",
+  "protobuf>=7.35",
+  "fastavro>=1.9",
+  "requests>=2.31",
+  "psycopg[binary]>=3.1",
+  "PyYAML>=6.0",
+  "PyJWT[crypto]>=2.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "grpcio-tools>=1.86.1", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/akolit/salesforce-cdc-sync"
+Issues = "https://github.com/akolit/salesforce-cdc-sync/issues"
+
+[project.scripts]
+sfsync = "sfsync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sfsync*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["sfsync/_proto"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["B008", "B017", "B023", "B027", "B905"]

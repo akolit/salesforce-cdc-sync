@@ -1,0 +1,60 @@
+# salesforce-cdc-sync configuration.
+# ${VAR} and ${VAR:-default} are read from the environment: keep secrets there, not in this file.
+
+salesforce:
+  login_url: ${SF_LOGIN_URL}              # your My Domain URL, e.g. https://acme.my.salesforce.com
+                                          # sandbox: https://acme--uat.sandbox.my.salesforce.com
+  auth: ${SF_AUTH:-client_credentials}    # client_credentials | jwt
+  client_id: ${SF_CLIENT_ID}              # External Client App consumer key
+  client_secret: ${SF_CLIENT_SECRET}      # client_credentials only
+  username: ${SF_USERNAME:-}              # jwt only: the integration user's username
+  private_key_file: ${SF_PRIVATE_KEY_FILE:-}  # jwt only
+  api_version: "62.0"
+  pubsub_endpoint: api.pubsub.salesforce.com:7443
+
+target:
+  type: postgres                          # which sink to write to (see docs/sinks.md)
+  dsn: ${DATABASE_URL}                    # postgresql://user:pass@host:5432/db
+  schema: salesforce                      # mirror and service tables live here
+
+sync:
+  batch_size: 100                         # events per request (Pub/Sub API max is 100)
+  delete_mode: soft                       # soft: keep the row with _sf_deleted = true | hard: delete the row
+  keep_event_log: false                   # true: also store every raw event in sf_event_log (contains record data)
+  overflow_lookback_seconds: 300
+  reconcile_interval_hours: 24            # built-in scheduled reconcile (0 = off; then schedule `sfsync reconcile`)
+  reconcile_window_hours: 26
+  poison_after_failures: 5                # a batch failing this often...
+  poison_after_seconds: 600               # ...for this long is retried event by event; failures go to sf_dead_letter
+  stall_timeout_seconds: 900              # reconnect if the server sends nothing (not even a keepalive) this long
+  tables: {}                              # optional object -> table name overrides, e.g. {Account: accounts}
+
+# One entry per Pub/Sub topic. Run `sfsync discover` to list what your org publishes.
+topics:
+  # --- A) Standard channel, one object per topic ---
+  - name: /data/AccountChangeEvent
+    type: cdc
+  # - name: /data/Custom_Object__ChangeEvent   # custom object: __c becomes __ChangeEvent
+  #   type: cdc
+
+  # --- B) A custom channel carrying several objects (one stream, one checkpoint) ---
+  # - name: /data/Mirror__chn
+  #   type: cdc
+  #   objects: [Account, Contact, Opportunity]  # required: used by bootstrap, reconcile and catch-up
+
+  # --- C) A custom platform event published by a Flow or trigger on each change ---
+  # - name: /event/Contact_Change__e
+  #   type: platform_event
+  #   object: Contact                       # Salesforce object the event describes
+  #   record_id_field: Record_Id__c         # event field holding the record Id
+  #   operation_field: Operation__c         # optional; values mapped below
+  #   operations: {CREATE: upsert, INSERT: upsert, UPDATE: upsert, UNDELETE: upsert, DELETE: delete}
+  #   timestamp_field: CreatedDate          # event field used as the change time
+  #   # Pick ONE way to read the values:
+  #   fields:                               # a) event field -> Salesforce field name
+  #     First_Name__c: FirstName
+  #     Last_Name__c: LastName
+  #     Email__c: Email
+  #   # payload_json_field: Payload__c      # b) a long text field holding JSON of the record
+  #   # strip_suffix: true                  # c) every event field, with __c removed
+  #   # refetch: true                       # d) ignore the payload; re-read the record through REST
