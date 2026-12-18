@@ -320,6 +320,10 @@ alerts:
 * **Formula and roll-up summary fields are not in change events.** They are
   filled by `bootstrap` and the nightly reconcile only, so they can be up to a
   day stale. Compute them in a view if you need them live.
+* **Some system-maintained fields change without a change event.** For example,
+  logging an activity (Task/Event) updates `LastActivityDate` and `SystemModstamp`
+  on the related Account and Contact, but no event is published for them (seen
+  in practice). The nightly reconcile picks these up, so they can be up to a day stale.
 * **Fields the integration user cannot read are silently missing.** Run
   `sfsync check` after any permission change.
 * **Large initial loads use the REST API**, not Bulk API 2.0. Objects with tens
