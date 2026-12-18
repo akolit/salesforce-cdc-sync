@@ -118,7 +118,12 @@ def cdc_ops(payload: dict, schema: dict, overflow_lookback: int = 300) -> list[C
     ids = list(header.get("recordIds") or [])
     ts = ms_to_dt(header.get("commitTimestamp"))
 
-    if change == "GAP_OVERFLOW" or any("*" in i for i in ids):
+    if any("*" in i for i in ids):
+        # A wildcard Id (e.g. "001*") means every record of the object changed, for
+        # example after a field type change. Those records usually keep their
+        # SystemModstamp, so only a full re-read catches them.
+        return [ChangeOp(sobject, RESYNC, [], ts, since=None)]
+    if change == "GAP_OVERFLOW":
         since = (ts or datetime.now(timezone.utc)) - timedelta(seconds=overflow_lookback)
         return [ChangeOp(sobject, RESYNC, [], ts, since=since)]
     if change.startswith("GAP_"):
@@ -172,7 +177,14 @@ def cdc_ops(payload: dict, schema: dict, overflow_lookback: int = 300) -> list[C
         raise ValueError(f"unknown changeType {change!r}")
 
     values.pop("Id", None)
-    return [ChangeOp(sobject, UPSERT, ids, ts, values, partial=(change == "UPDATE"))]
+    ops = [ChangeOp(sobject, UPSERT, ids, ts, values, partial=(change == "UPDATE"))]
+    # Person names (Contact, Lead, User, ...) arrive as a compound "Name" whose parts
+    # are flattened to FirstName, LastName, ... The formatted Name itself is never in
+    # the event, so re-read the record whenever a part changes.
+    name_schema = _record_schema(next((f["type"] for f in schema["fields"] if f["name"] == "Name"), None))
+    if name_schema is not None and any(k["name"] in values for k in name_schema["fields"]):
+        ops.append(ChangeOp(sobject, REFETCH, ids, ts))
+    return ops
 
 
 # ----------------------------------------------------------------------------

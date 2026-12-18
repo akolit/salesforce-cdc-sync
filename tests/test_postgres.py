@@ -233,3 +233,24 @@ def test_hard_delete_mode(env):
     env.proc.handle([create(env, 12, TS, Name="z")], None)
     env.proc.handle([env.ev({"ChangeEventHeader": header("Account", [rid(12)], "DELETE", TS + 1)})], None)
     assert row(env, rid(12)) is None
+
+
+def test_repair_request_arriving_during_a_reread_is_kept(env):
+    env.sink.enqueue_repair("Account", None, "first")
+    job = env.sink.next_repair()
+    env.sink.enqueue_repair("Account", None, "arrived while running")  # same since, new request
+    env.sink.finish_repair("Account", job[3])
+    assert [r[2] for r in queue_rows(env)] == ["arrived while running"]
+    env.sink.finish_repair("Account", env.sink.next_repair()[3])
+    assert queue_rows(env) == []
+
+
+def test_hard_mode_rest_reads_do_not_resurrect_deleted_rows(env):
+    env.sink.delete_mode = "hard"
+    env.proc.handle([create(env, 50, TS, Name="soon gone")], None)
+    env.rest.records[("Account", rid(50))] = {"Id": rid(50), "Name": "soon gone", "IsDeleted": True,
+                                              "SystemModstamp": "2099-01-01T00:00:00.000+0000"}
+    env.rest.records[("Account", rid(51))] = {"Id": rid(51), "Name": "in recycle bin", "IsDeleted": True,
+                                              "SystemModstamp": "2099-01-01T00:00:00.000+0000"}
+    resync_object(env.rest, env.sink, "Account", None)
+    assert row(env, rid(50)) is None and row(env, rid(51)) is None
