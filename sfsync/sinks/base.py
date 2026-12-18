@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 TypeLookup = Callable[[str, str], "str | None"]  # (sobject, field) -> Salesforce type or None
 Checkpoint = tuple[bytes, "datetime | None", datetime]  # replay_id, last_event_ts, updated_at
-RepairJob = tuple[str, "datetime | None", int]  # sobject, since (None = all rows), attempts so far
+RepairJob = tuple[str, "datetime | None", int, int]  # sobject, since (None = all rows), attempts, generation
 
 
 class TopicLock(ABC):
@@ -128,15 +128,17 @@ class Sink(ABC):
 
     @abstractmethod
     def enqueue_repair(self, sobject: str, since: datetime | None, reason: str) -> None:
-        """Persist a pending re-read. Requests for one object merge into the earliest ``since``."""
+        """Persist a pending re-read. Requests for one object merge into the earliest
+        ``since`` (None wins) and bump the job's generation."""
 
     @abstractmethod
     def next_repair(self) -> RepairJob | None:
         """The next due re-read, or None."""
 
     @abstractmethod
-    def finish_repair(self, sobject: str, since: datetime | None) -> None:
-        """Remove the job, unless an earlier ``since`` was merged in while it ran."""
+    def finish_repair(self, sobject: str, generation: int) -> None:
+        """Remove the job, unless a new request was merged in while it ran
+        (its generation no longer matches): then it stays queued."""
 
     @abstractmethod
     def fail_repair(self, sobject: str, error: str, attempts: int) -> None:

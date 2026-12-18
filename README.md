@@ -13,9 +13,10 @@ target; the target is a plug-in, so other databases can be added
 ([docs/sinks.md](docs/sinks.md)).
 
 * **Near real time**: changes usually land within a few seconds.
-* **Exactly-once effect**: each batch of rows and its replay position commit in
-  one transaction, and rows only move forward in time, so restarts, replays and
-  overlaps never lose or corrupt data.
+* **At-least-once delivery, idempotent apply**: each batch of rows and its
+  replay position commit in one transaction, and rows only move forward in
+  time, so an event that is delivered twice (after a restart, a failover or a
+  replay) never loses or corrupts data.
 * **Self-healing**: gap events, overflow events, diff-encoded text fields and
   outages longer than the 72-hour retention are repaired automatically through
   the REST API, plus a nightly reconcile as a safety net.
@@ -60,7 +61,7 @@ target; the target is a plug-in, so other databases can be added
 3. Each event is decoded and turned into an upsert or delete. Updates carry only
    the changed fields, so only those columns are written.
 4. The batch and the stream position (replay Id) commit together. After a
-   restart the stream resumes exactly where it stopped.
+   restart the stream resumes from the last committed position.
 5. When an event cannot carry the data (gap or overflow events, more than 72
    hours of downtime), the record or object is re-read through the REST API.
 
@@ -179,6 +180,7 @@ topics:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `salesforce.auth` | `client_credentials` | `jwt` uses `username` + `private_key_file` instead of a secret |
+| `salesforce.jwt_audience` | login or test URL | JWT only: the token audience. Defaults to `https://test.salesforce.com` when `login_url` is a sandbox, otherwise `https://login.salesforce.com` |
 | `salesforce.api_version` | `62.0` | REST API version for describe/query |
 | `target.type` | `postgres` | Which sink writes the data |
 | `target.schema` | `salesforce` | Schema for mirror and service tables |
@@ -293,6 +295,7 @@ Other limits worth knowing:
 | --- | --- | --- |
 | `GAP_CREATE` / `GAP_UPDATE` / `GAP_DELETE` / `GAP_UNDELETE` | Salesforce could not capture the field values (e.g. internal or direct database changes) | Re-reads those records through REST in the same batch; records that no longer exist are marked deleted |
 | `GAP_OVERFLOW` | A single transaction changed more than 100,000 records | Queues a background re-read of the object's rows modified since the event (minus `overflow_lookback_seconds`) |
+| Wildcard record Id (e.g. `001*`) | Every record of the object changed, e.g. after a field type change | Queues a full re-read of the object (those records usually keep their `SystemModstamp`) |
 | Field in `diffFields` | Large text fields sent as a diff | Re-reads the record |
 | Replay Id rejected | Down more than 72 hours, or sandbox refreshed | Re-subscribes from the latest event and re-reads every object of the topic since the last checkpoint |
 

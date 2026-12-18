@@ -95,3 +95,34 @@ def test_objects_for_topic():
     assert objects_for_topic(TopicConfig(name="/data/AccountChangeEvent")) == ["Account"]
     assert objects_for_topic(TopicConfig(name="/data/Invoice__ChangeEvent")) == ["Invoice__c"]
     assert objects_for_topic(TopicConfig(name="/data/Mirror__chn", objects=["Account", "Contact"])) == ["Account", "Contact"]
+
+
+def test_wildcard_record_ids_trigger_full_reread():
+    [op] = cdc_ops({"ChangeEventHeader": header("Account", ["001*"], "UPDATE", TS, changed=["Name"])}, S)
+    assert op.kind == RESYNC and op.since is None
+
+
+PERSON_NAME = {"type": "record", "name": "Name", "namespace": "com.sforce.eventbus", "fields": [
+    {"name": n, "type": ["null", "string"], "default": None} for n in ("Salutation", "FirstName", "LastName")
+]}
+CONTACT = {"type": "record", "name": "ContactChangeEvent", "fields": [
+    {"name": "ChangeEventHeader", "type": {"type": "record", "name": "H", "fields": []}},
+    {"name": "Name", "type": ["null", PERSON_NAME], "default": None},
+    {"name": "Email", "type": ["null", "string"], "default": None},
+]}
+
+
+def test_person_name_change_also_rereads_the_record():
+    h = header("Contact", [rid(5)], "UPDATE", TS, changed=["Name.LastName"], schema=CONTACT)
+    ops = cdc_ops({"ChangeEventHeader": h, "Name": {"LastName": "Smith"}}, CONTACT)
+    assert [o.kind for o in ops] == [UPSERT, REFETCH]
+    assert ops[0].fields == {"LastName": "Smith"} and ops[1].record_ids == [rid(5)]
+
+
+def test_person_create_rereads_and_other_changes_do_not():
+    h = header("Contact", [rid(6)], "CREATE", TS)
+    ops = cdc_ops({"ChangeEventHeader": h, "Name": {"FirstName": "Ann", "LastName": "Lee"}, "Email": "a@b.c"}, CONTACT)
+    assert [o.kind for o in ops] == [UPSERT, REFETCH]
+    h = header("Contact", [rid(6)], "UPDATE", TS, changed=["Email"], schema=CONTACT)
+    ops = cdc_ops({"ChangeEventHeader": h, "Email": "x@y.z"}, CONTACT)
+    assert [o.kind for o in ops] == [UPSERT]

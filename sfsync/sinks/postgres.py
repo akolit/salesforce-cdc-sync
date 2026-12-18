@@ -177,8 +177,12 @@ class PostgresSink(Sink):
                     attempts        int NOT NULL DEFAULT 0,
                     last_error      text,
                     next_attempt_at timestamptz NOT NULL DEFAULT now(),
-                    created_at      timestamptz NOT NULL DEFAULT now()
+                    created_at      timestamptz NOT NULL DEFAULT now(),
+                    generation      bigint NOT NULL DEFAULT 0  -- bumped on every request
                 )""").format(sql.Identifier(self.schema)))
+            self.conn.execute(sql.SQL(  # tables created by earlier versions
+                "ALTER TABLE {}.sf_repair_queue ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 0"
+            ).format(sql.Identifier(self.schema)))
             self.conn.execute(sql.SQL("""
                 CREATE TABLE IF NOT EXISTS {}.sf_dead_letter (
                     id           bigserial PRIMARY KEY,
@@ -291,6 +295,11 @@ class PostgresSink(Sink):
             values = {f: convert(v, types[f]) for f, v in r.items() if f.lower() not in SYSTEM_COLUMNS}
             if floor_ts is not None:
                 version = max(v for v in (version, floor_ts) if v is not None)
+            if self.delete_mode == "hard" and r.get("IsDeleted"):
+                # queryAll also returns recycle-bin rows: in hard mode they must not come back.
+                self._delete(table, r["Id"], version, None)
+                n += 1
+                continue
             res = self._upsert(table, r["Id"], values, version, None, deleted=bool(r.get("IsDeleted")),
                                rest=floor_ts is None)
             n += res is not None
@@ -374,20 +383,22 @@ class PostgresSink(Sink):
             ON CONFLICT (sobject) DO UPDATE SET
                 since = CASE WHEN sf_repair_queue.since IS NULL OR EXCLUDED.since IS NULL THEN NULL
                              ELSE LEAST(sf_repair_queue.since, EXCLUDED.since) END,
-                reason = EXCLUDED.reason, next_attempt_at = LEAST(sf_repair_queue.next_attempt_at, now())
+                reason = EXCLUDED.reason, next_attempt_at = LEAST(sf_repair_queue.next_attempt_at, now()),
+                generation = sf_repair_queue.generation + 1
             """).format(sql.Identifier(self.schema)), (sobject, since, reason))
 
-    def next_repair(self) -> tuple[str, datetime | None, int] | None:
+    def next_repair(self) -> tuple[str, datetime | None, int, int] | None:
         row = self.conn.execute(sql.SQL(
-            "SELECT sobject, since, attempts FROM {}.sf_repair_queue WHERE next_attempt_at <= now() "
+            "SELECT sobject, since, attempts, generation FROM {}.sf_repair_queue WHERE next_attempt_at <= now() "
             "ORDER BY next_attempt_at LIMIT 1").format(sql.Identifier(self.schema))).fetchone()
-        return None if row is None else (row[0], row[1], row[2])
+        return None if row is None else (row[0], row[1], row[2], row[3])
 
-    def finish_repair(self, sobject: str, since: datetime | None) -> None:
-        # Only remove the entry if no earlier re-read was merged in while this one ran.
+    def finish_repair(self, sobject: str, generation: int) -> None:
+        # Only remove the entry if no new request arrived while this re-read ran;
+        # otherwise it stays queued and runs again.
         self.conn.execute(sql.SQL(
-            "DELETE FROM {}.sf_repair_queue WHERE sobject = %s AND since IS NOT DISTINCT FROM %s"
-        ).format(sql.Identifier(self.schema)), (sobject, since))
+            "DELETE FROM {}.sf_repair_queue WHERE sobject = %s AND generation = %s"
+        ).format(sql.Identifier(self.schema)), (sobject, generation))
 
     def fail_repair(self, sobject: str, error: str, attempts: int) -> None:
         delay = min(60 * 2 ** attempts, 3600)

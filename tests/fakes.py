@@ -72,7 +72,9 @@ def bitmap(schema: dict, names: list[str]) -> list[str]:
         if "." in n:
             parent, child = n.split(".")
             pos = top.index(parent)
-            kids = [f["name"] for f in ADDRESS["fields"]]
+            ptype = schema["fields"][pos]["type"]
+            rec = next(t for t in (ptype if isinstance(ptype, list) else [ptype]) if isinstance(t, dict))
+            kids = [f["name"] for f in rec["fields"]]
             nested[pos] = nested.get(pos, 0) | (1 << kids.index(child))
             value |= 1 << pos
         else:
