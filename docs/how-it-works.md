@@ -87,6 +87,13 @@ system updates, field access granted later). Every `reconcile_interval_hours`
 `reconcile_window_hours` (default 26) and applies them through the same version
 guard. `sfsync reconcile --since 3d` does the same on demand.
 
+The time of the last scheduled run is stored in `sf_sync_state`, so restarts
+and a host going to sleep do not reset the schedule. On the very first start
+the clock starts then (the initial load is `bootstrap`'s job), and the log says
+when the next run is due ("next scheduled reconcile at ..."). It only finds
+rows whose `SystemModstamp` falls in the window: it repairs changes the stream
+missed, not edits made directly in the mirror to older rows.
+
 ## Schema evolution
 
 * A new object gets a new table on its first event or read.

@@ -180,6 +180,12 @@ class PostgresSink(Sink):
                     created_at      timestamptz NOT NULL DEFAULT now(),
                     generation      bigint NOT NULL DEFAULT 0  -- bumped on every request
                 )""").format(sql.Identifier(self.schema)))
+            self.conn.execute(sql.SQL("""
+                CREATE TABLE IF NOT EXISTS {}.sf_sync_state (
+                    key         text PRIMARY KEY,
+                    value       timestamptz NOT NULL,
+                    updated_at  timestamptz NOT NULL DEFAULT now()
+                )""").format(sql.Identifier(self.schema)))
             self.conn.execute(sql.SQL(  # tables created by earlier versions
                 "ALTER TABLE {}.sf_repair_queue ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 0"
             ).format(sql.Identifier(self.schema)))
@@ -406,6 +412,17 @@ class PostgresSink(Sink):
             "UPDATE {}.sf_repair_queue SET attempts = attempts + 1, last_error = %s, "
             "next_attempt_at = now() + make_interval(secs => %s) WHERE sobject = %s"
         ).format(sql.Identifier(self.schema)), (error[:2000], delay, sobject))
+
+    def get_state(self, key: str) -> datetime | None:
+        row = self.conn.execute(sql.SQL("SELECT value FROM {}.sf_sync_state WHERE key = %s").format(
+            sql.Identifier(self.schema)), (key,)).fetchone()
+        return None if row is None else row[0]
+
+    def set_state(self, key: str, value: datetime) -> None:
+        self.conn.execute(sql.SQL(
+            "INSERT INTO {}.sf_sync_state (key, value) VALUES (%s, %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()"
+        ).format(sql.Identifier(self.schema)), (key, value))
 
     def dead_letter(self, topic: str, replay_id: bytes, schema_id: str, payload: bytes,
                     entity: str | None, record_ids: list[str] | None, error: str) -> None:

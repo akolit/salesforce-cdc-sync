@@ -148,6 +148,13 @@ class Sink(ABC):
     def dead_letter(self, topic: str, replay_id: bytes, schema_id: str, payload: bytes,
                     entity: str | None, record_ids: list[str] | None, error: str) -> None: ...
 
+    @abstractmethod
+    def get_state(self, key: str) -> datetime | None:
+        """A stored timestamp (e.g. ``last_scheduled_reconcile``), or None."""
+
+    @abstractmethod
+    def set_state(self, key: str, value: datetime) -> None: ...
+
     def log_event(self, topic: str, replay_id: bytes, payload: dict[str, Any]) -> None:
         """Store a raw decoded event (only when ``sync.keep_event_log`` is on)."""
         raise NotImplementedError(f"{type(self).__name__} does not support keep_event_log")

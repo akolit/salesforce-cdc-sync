@@ -250,6 +250,7 @@ Service tables in the same schema:
 | `sf_sync_checkpoint` | One row per topic: replay Id, time of the last event, event count, last update |
 | `sf_repair_queue` | Pending whole-object re-reads (overflow, expired position, dead letters, scheduled reconcile) |
 | `sf_dead_letter` | Events that kept failing. Should stay empty: alert on any row |
+| `sf_sync_state` | Small service state, e.g. `last_scheduled_reconcile` |
 | `sf_event_log` | Raw events, only with `keep_event_log: true` |
 
 ## Limits it consumes
