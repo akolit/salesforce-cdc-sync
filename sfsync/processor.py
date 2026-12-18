@@ -5,7 +5,6 @@ import io
 import json
 import logging
 import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -85,6 +84,7 @@ class Repairer:
         self.poll_seconds = poll_seconds
         self.stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._announced: datetime | None = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._loop, name="repairer", daemon=True)
@@ -96,18 +96,11 @@ class Repairer:
     def _loop(self) -> None:
         sink: Sink | None = None
         conn_errors: tuple[type[BaseException], ...] = sink_class(self.cfg.target.type).connection_errors
-        hours = self.cfg.sync.reconcile_interval_hours
-        next_reconcile = time.monotonic() + hours * 3600 if hours else None
         while not self.stop.is_set():
             try:
                 if sink is None or sink.closed:
                     sink = self._connect()
-                if next_reconcile is not None and time.monotonic() >= next_reconcile:
-                    since = datetime.now(timezone.utc) - timedelta(hours=self.cfg.sync.reconcile_window_hours)
-                    with sink.transaction():
-                        for obj in self.objects:
-                            sink.enqueue_repair(obj, since, "scheduled reconcile")
-                    next_reconcile = time.monotonic() + hours * 3600
+                self.schedule_reconcile(sink)
                 job = sink.next_repair()
                 if job is None:
                     self.stop.wait(self.poll_seconds)
@@ -120,6 +113,37 @@ class Repairer:
             except Exception:  # noqa: BLE001 - keep the worker alive whatever happens
                 log.exception("repairer loop error")
                 self.stop.wait(10)
+
+    def schedule_reconcile(self, sink: Sink, now: datetime | None = None) -> bool:
+        """Queue the scheduled reconcile when it is due. Returns True if queued.
+
+        The time of the last run is stored in the target, so restarts (and a
+        laptop going to sleep) do not reset the schedule. On the very first
+        start the clock starts now: the initial load is `bootstrap`'s job."""
+        hours = self.cfg.sync.reconcile_interval_hours
+        if not hours or not self.objects:
+            return False
+        now = now or datetime.now(timezone.utc)
+        interval = timedelta(hours=hours)
+        last = sink.get_state("last_scheduled_reconcile")
+        if last is None:
+            with sink.transaction():
+                sink.set_state("last_scheduled_reconcile", now)
+            log.info("scheduled reconcile every %s h; first run at %s", hours, (now + interval).isoformat())
+            return False
+        if now < last + interval:
+            if self._announced != last:
+                self._announced = last
+                log.info("next scheduled reconcile at %s", (last + interval).isoformat())
+            return False
+        since = now - timedelta(hours=self.cfg.sync.reconcile_window_hours)
+        with sink.transaction():
+            for obj in self.objects:
+                sink.enqueue_repair(obj, since, "scheduled reconcile")
+            sink.set_state("last_scheduled_reconcile", now)
+        log.info("scheduled reconcile queued for %d objects (rows modified since %s)", len(self.objects),
+                 since.isoformat())
+        return True
 
     def run_job(self, sink: Sink, sobject: str, since: datetime | None, attempts: int, generation: int) -> None:
         try:

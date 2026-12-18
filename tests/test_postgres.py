@@ -254,3 +254,41 @@ def test_hard_mode_rest_reads_do_not_resurrect_deleted_rows(env):
                                               "SystemModstamp": "2099-01-01T00:00:00.000+0000"}
     resync_object(env.rest, env.sink, "Account", None)
     assert row(env, rid(50)) is None and row(env, rid(51)) is None
+
+
+def test_scheduled_reconcile_survives_restarts_and_repairs_drift(env):
+    from datetime import datetime, timedelta, timezone
+    env.cfg.sync.reconcile_interval_hours = 24
+    env.cfg.sync.reconcile_window_hours = 26
+    t0 = datetime(2026, 1, 1, 3, 0, tzinfo=timezone.utc)
+    rep = Repairer(env.cfg, env.rest, TypeCache(env.rest), ["Account"])
+
+    assert rep.schedule_reconcile(env.sink, now=t0) is False          # first start: clock starts, nothing queued
+    assert env.sink.get_state("last_scheduled_reconcile") == t0
+    restarted = Repairer(env.cfg, env.rest, TypeCache(env.rest), ["Account"])  # a restart keeps the schedule
+    assert restarted.schedule_reconcile(env.sink, now=t0 + timedelta(hours=23)) is False
+    assert queue_rows(env) == []
+
+    # The mirror drifted: a row holds an older version than Salesforce, one row is missing.
+    env.proc.handle([create(env, 60, TS, Name="stale")], None)
+    env.rest.records[("Account", rid(60))] = {"Id": rid(60), "Name": "current", "IsDeleted": False,
+                                              "SystemModstamp": "2099-01-01T00:00:00.000+0000"}
+    env.rest.records[("Account", rid(61))] = {"Id": rid(61), "Name": "never seen", "IsDeleted": False,
+                                              "SystemModstamp": "2099-01-01T00:00:00.000+0000"}
+
+    due = t0 + timedelta(hours=24, minutes=1)
+    assert restarted.schedule_reconcile(env.sink, now=due) is True
+    [(obj, since, reason)] = queue_rows(env)
+    assert obj == "Account" and reason == "scheduled reconcile" and since == due - timedelta(hours=26)
+    assert env.sink.get_state("last_scheduled_reconcile") == due
+    assert restarted.schedule_reconcile(env.sink, now=due + timedelta(minutes=5)) is False  # not twice
+
+    restarted.run_job(env.sink, *env.sink.next_repair())
+    assert row(env, rid(60))["name"] == "current" and row(env, rid(61))["name"] == "never seen"
+    assert queue_rows(env) == []
+
+
+def test_scheduled_reconcile_off(env):
+    env.cfg.sync.reconcile_interval_hours = 0
+    rep = Repairer(env.cfg, env.rest, TypeCache(env.rest), ["Account"])
+    assert rep.schedule_reconcile(env.sink) is False and env.sink.get_state("last_scheduled_reconcile") is None
