@@ -18,7 +18,7 @@ target:
 
 ## What a sink must guarantee
 
-The engine's exactly-once behaviour depends on two properties of the target:
+The engine's "at-least-once delivery, idempotent apply" behaviour depends on two properties of the target:
 
 1. **Transactions.** The rows of a batch, the topic checkpoint, queued repairs
    and dead letters commit together or not at all. Without this, a crash between

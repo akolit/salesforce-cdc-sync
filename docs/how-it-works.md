@@ -32,9 +32,14 @@ REST API (describe, query, retrieve) ◄────── gap / overflow / boot
 | CDC `DELETE` | Mark deleted (`_sf_deleted = true`), or delete the row with `delete_mode: hard` |
 | Merged events (several record Ids) | Applied to each record |
 | Field listed in `diffFields` (large text sent as a diff) | The record is re-read through REST |
+| Person name changed (Contact, Lead, User, ...) | Events carry the parts (`FirstName`, `LastName`, ...) but not the formatted `Name`, so the record is also re-read through REST |
 | Platform event | Mapping from `config.yaml`: record Id field, operation field, then values from a field map, a JSON field, or a REST re-read |
 
 ## Ordering and idempotency
+
+Delivery is **at least once**: after a crash, a failover or a lost lock, a batch
+can be received again (in a rare window a standby can even take over just
+before the old copy's last commit). Applying is **idempotent**, so this is safe.
 
 Every row stores `_sf_version_ts`, the commit time of the change that wrote it.
 A write only lands if it is at least as new as the row. That makes it safe to:
@@ -52,11 +57,13 @@ placeholder instead:
 | --- | --- | --- |
 | `GAP_CREATE`, `GAP_UPDATE`, `GAP_DELETE`, `GAP_UNDELETE` | The change happened but its field values could not be captured (e.g. a change made directly in the database by Salesforce, or an internal error) | Re-reads the listed records through REST (batched, before the transaction opens). Records that no longer exist are marked deleted |
 | `GAP_OVERFLOW` | More than 100,000 changes in one transaction (e.g. a mass update); no per-record events follow | Queues a background re-read of every row of that object modified since the event's commit time minus `overflow_lookback_seconds` |
+| Wildcard record Id (`001*`) | Every record of the object changed (e.g. a custom field's type changed) | Queues a full re-read of the object, since those records usually keep their `SystemModstamp` |
 
 Queued re-reads live in `sf_repair_queue`, written in the same transaction as
 the checkpoint, so a restart never loses one. Several requests for the same
-object merge into the earliest start time. Failures (e.g. API limit reached)
-back off exponentially up to one hour.
+object merge into the earliest start time; a request that arrives while a
+re-read of that object is running keeps the job queued, so it runs again.
+Failures (e.g. API limit reached) back off exponentially up to one hour.
 
 ## Failure handling
 

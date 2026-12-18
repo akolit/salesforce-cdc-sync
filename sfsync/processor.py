@@ -121,7 +121,7 @@ class Repairer:
                 log.exception("repairer loop error")
                 self.stop.wait(10)
 
-    def run_job(self, sink: Sink, sobject: str, since: datetime | None, attempts: int) -> None:
+    def run_job(self, sink: Sink, sobject: str, since: datetime | None, attempts: int, generation: int) -> None:
         try:
             n = resync_object(self.rest, sink, sobject, since)
         except sink.connection_errors:
@@ -131,7 +131,7 @@ class Repairer:
             log.exception("re-read of %s since %s failed (attempt %d); will retry", sobject, since, attempts + 1)
             sink.fail_repair(sobject, f"{type(err).__name__}: {err}", attempts)
             return
-        sink.finish_repair(sobject, since)
+        sink.finish_repair(sobject, generation)
         log.info("re-read %s since %s: %d rows applied", sobject, since, n)
 
 

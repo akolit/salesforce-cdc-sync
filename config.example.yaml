@@ -9,6 +9,8 @@ salesforce:
   client_secret: ${SF_CLIENT_SECRET}      # client_credentials only
   username: ${SF_USERNAME:-}              # jwt only: the integration user's username
   private_key_file: ${SF_PRIVATE_KEY_FILE:-}  # jwt only
+  jwt_audience: ${SF_JWT_AUDIENCE:-}      # jwt only; default https://login.salesforce.com,
+                                          # or https://test.salesforce.com when login_url is a sandbox
   api_version: "62.0"
   pubsub_endpoint: api.pubsub.salesforce.com:7443
 
