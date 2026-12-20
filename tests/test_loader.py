@@ -9,10 +9,11 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
+from sfsync.auth import AuthError
 from sfsync.loader import bootstrap_object, resync_object
 from sfsync.processor import Repairer, TypeCache
-from sfsync.rest import BulkJobFailed, SalesforceRest
-from sfsync.sinks.base import LIVE, LOADING, ObjectState
+from sfsync.rest import BulkJobFailed, SalesforceApiError, SalesforceRest
+from sfsync.sinks.base import LIVE, LOADING, ObjectState, Sink
 
 from .fakes import FakeSession, header, rid
 from .test_postgres import TS, create, env, queue_rows, row  # noqa: F401 - env is a fixture
@@ -113,6 +114,63 @@ def test_object_whose_mirror_is_complete_is_recognised_as_loaded(env):  # noqa: 
     rep.schedule_reconcile(env.sink, now=t0)
     rep.schedule_reconcile(env.sink, now=t0 + timedelta(hours=25))
     assert state(env).state == LIVE and [r[0] for r in queue_rows(env)] == ["Account"]
+
+
+@pytest.mark.parametrize("error", [requests.ReadTimeout("slow"), SalesforceApiError("limit", 403, "REQUEST_LIMIT_EXCEEDED"),
+                                   AuthError("login failed")])
+def test_failed_row_count_never_drops_a_reread(env, monkeypatch, error):  # noqa: F811
+    """Right after an upgrade no object has a state yet; a failed COUNT() says nothing about it."""
+    unload(env)
+    env.rest.records[("Account", rid(230))] = sf_row(230, "from sf")
+    env.proc.handle([create(env, 230, TS, Name="a")], None)
+    env.sink.enqueue_repair("Account", None, "wildcard")
+    rep = Repairer(env.cfg, env.rest, TypeCache(env.rest), ["Account"])
+    real = env.rest.count_modified_since
+
+    def fails(*a, **kw):
+        raise error
+
+    monkeypatch.setattr(env.rest, "count_modified_since", fails)
+    job = env.sink.next_repair()
+    rep.run_job(env.sink, *job)
+    assert len(queue_rows(env)) == 1 and env.sink.next_repair() is None  # kept, with backoff
+    t0 = datetime(2026, 1, 1, 3, 0, tzinfo=timezone.utc)
+    rep.schedule_reconcile(env.sink, now=t0)
+    rep.schedule_reconcile(env.sink, now=t0 + timedelta(hours=25))  # queued too: it waits for an answer
+    assert len(queue_rows(env)) == 1 and state(env) is None
+
+    monkeypatch.setattr(env.rest, "count_modified_since", real)  # no six-hour wait after a failure
+    sobject, since, attempts, generation = env.conn.execute(
+        f'SELECT sobject, since, attempts, generation FROM "{env.schema}".sf_repair_queue').fetchone()
+    rep.run_job(env.sink, sobject, since, attempts, generation)
+    assert state(env).state == LIVE and queue_rows(env) == []
+
+
+def test_low_allowance_keeps_the_reread_of_an_object_without_a_state(env):  # noqa: F811
+    unload(env)
+    env.cfg.sync.api_reserve_percent = 10
+    env.rest.api_used, env.rest.api_max, env.rest._usage_at = 95, 100, float("inf")
+    env.sink.enqueue_repair("Account", None, "overflow event")
+    Repairer(env.cfg, env.rest, TypeCache(env.rest), ["Account"]).run_job(env.sink, *env.sink.next_repair())
+    assert env.rest.calls == [] and len(queue_rows(env)) == 1
+
+
+@pytest.mark.parametrize("mode, loaded", [("hard", True), ("soft", False)])
+def test_recycle_bin_rows_only_count_when_the_mirror_keeps_them(env, mode, loaded):  # noqa: F811
+    unload(env)
+    env.cfg.sync.delete_mode = mode
+    env.proc.handle([create(env, 240, TS, Name="a")], None)
+    env.rest.records[("Account", rid(240))] = sf_row(240, "a")
+    env.rest.records[("Account", rid(241))] = sf_row(241, "gone", deleted=True)
+    rep = Repairer(env.cfg, env.rest, TypeCache(env.rest), ["Account"])
+    assert rep.is_loaded(env.sink, "Account") is loaded
+
+
+def test_bootstrap_works_on_a_sink_without_load_states(env, monkeypatch):  # noqa: F811
+    for name in ("object_state", "set_object_state", "existing_ids", "count_rows"):
+        monkeypatch.setattr(type(env.sink), name, getattr(Sink, name))
+    env.rest.records[("Account", rid(250))] = sf_row(250, "a")
+    assert bootstrap_object(env.rest, env.sink, "Account", env.cfg.sync) == 1
 
 
 def test_rereads_wait_while_a_load_is_running(env):  # noqa: F811

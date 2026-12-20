@@ -169,10 +169,12 @@ class SalesforceRest:
             self._request("GET", f"{self._base()}/query", params={"q": f"SELECT {fields} FROM {sobject} LIMIT 0"})
         return soql
 
-    def count_modified_since(self, sobject: str, since: datetime | None) -> int:
-        """How many rows a re-read would return (deleted rows included). One API call."""
+    def count_modified_since(self, sobject: str, since: datetime | None, include_deleted: bool = True) -> int:
+        """How many rows a re-read would return. Deleted rows still in the recycle
+        bin count too unless ``include_deleted`` is False. One API call."""
         soql = f"SELECT COUNT() FROM {sobject}{_where_since(since)}"
-        return int(self._request("GET", f"{self._base()}/queryAll", params={"q": soql}).json()["totalSize"])
+        resource = "queryAll" if include_deleted else "query"
+        return int(self._request("GET", f"{self._base()}/{resource}", params={"q": soql}).json()["totalSize"])
 
     # ------------------------------------------------------------------ Bulk API 2.0 query
     # For reads too large for the REST query API: the query runs as a server-side

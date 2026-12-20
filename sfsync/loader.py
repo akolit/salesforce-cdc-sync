@@ -168,19 +168,26 @@ def _progress_line(sobject: str, rows: int, total: int, done: int, seconds: floa
     return line + f", {rate:,.0f} rows/s"
 
 
-def recognise_loaded(rest: SalesforceRest, sink: Sink, sobject: str) -> bool:
+def recognise_loaded(rest: SalesforceRest, sink: Sink, sobject: str, count_deleted: bool = True) -> bool | None:
     """For an object without a stored state: decide from row counts whether it was
     loaded (by an earlier version, or because it is small and events filled it)
     and store LIVE if so. A mirror that holds a fraction of the rows is a missing
-    initial load, not drift for the reconcile to repair."""
+    initial load, not drift for the reconcile to repair.
+
+    Returns None when the rows could not be counted: that says nothing about the
+    object, so callers must not drop work because of it. ``count_deleted`` is
+    False for a mirror that does not keep deleted rows (``delete_mode: hard``)."""
     mirror = sink.count_rows(sobject)
     if mirror is None:
         return False
     try:
-        in_salesforce = rest.count_modified_since(sobject, None)
-    except (SalesforceApiError, requests.RequestException) as err:
-        log.warning("%s: could not count rows in Salesforce (%s); treating it as not loaded", sobject, err)
-        return False
+        in_salesforce = rest.count_modified_since(sobject, None, include_deleted=count_deleted)
+    except sink.connection_errors:
+        raise
+    except Exception as err:  # noqa: BLE001 - timeout, API limit, failed login, ...
+        log.warning("%s: could not count rows in Salesforce (%s), so it is not known whether the object was loaded. "
+                    "If it was, `sfsync bootstrap --object %s --mark-loaded` records that", sobject, err, sobject)
+        return None
     if mirror >= in_salesforce * LOADED_RATIO:
         sink.set_object_state(sobject, ObjectState(LIVE, rows=mirror, loaded_at=datetime.now(timezone.utc)))
         log.info("%s: mirror holds %d of %d rows; marked as loaded", sobject, mirror, in_salesforce)

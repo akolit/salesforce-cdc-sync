@@ -7,6 +7,7 @@ record change ──► Change Data Capture        one gRPC stream per topic    
                   event bus (72 h)  ──────►  Pub/Sub API Subscribe  ──decode Avro──►  + checkpoint per topic
                                              (flow control, 100/request)              (same transaction)
 REST API (describe, query, retrieve) ◄────── gap / overflow / bootstrap re-reads
+Bulk API 2.0 (large reads)
 ```
 
 1. **Login** with the OAuth client credentials (or JWT) flow. The Pub/Sub API
@@ -64,6 +65,7 @@ the checkpoint, so a restart never loses one. Several requests for the same
 object merge into the earliest start time; a request that arrives while a
 re-read of that object is running keeps the job queued, so it runs again.
 Failures (e.g. API limit reached) back off exponentially up to one hour.
+Re-reads only run for loaded objects; see [load state](#initial-load-and-load-state).
 
 ## Failure handling
 
@@ -77,6 +79,8 @@ Failures (e.g. API limit reached) back off exponentially up to one hour.
 | Server silent for `stall_timeout_seconds` | Reconnects (Salesforce normally sends a keepalive every 270 s) |
 | Token expired | Logs in again and reconnects |
 | Field deleted or access removed in Salesforce | Refreshes `describe` and retries the read without it |
+| Initial load interrupted | The object stays `loading` and its re-reads wait. Run `sfsync bootstrap` for it again: a Bulk API load resumes after the last complete page, a REST load starts over |
+| Daily API allowance nearly used up | Lookups of unseen rows stop and queued re-reads wait with backoff; rows in the mirror keep following the stream. Usage is checked again at most every five minutes |
 | A subscriber thread dies | The process exits with code 1 so Docker/systemd restarts it |
 
 ## Initial load and load state
@@ -86,7 +90,8 @@ Failures (e.g. API limit reached) back off exponentially up to one hour.
 a Bulk API 2.0 query job and downloads the result as CSV, 50,000 rows per call.
 Each chunk is copied into a temporary table and merged with one statement under
 the usual version guard, and the position in the result is stored with it, so
-an interrupted load resumes from the last complete page.
+an interrupted load resumes from the last complete page. The page size is
+`bulk_page_rows`.
 
 Each object has a state in `sf_object_state`:
 
@@ -100,7 +105,9 @@ A bootstrap ends by queueing a re-read of everything modified since shortly
 before it began, which picks up changes made while it ran. An object without a
 state whose table already holds at least 98% of the rows in Salesforce is
 marked `live` automatically (checked with one `COUNT()` call when a re-read is
-due, at most every six hours).
+due; "not loaded" is remembered for six hours, except by the scheduled
+reconcile). Rows in the recycle bin are left out of the count with
+`delete_mode: hard`. If the count fails, re-reads wait and try again.
 
 ## Rows the mirror has not seen
 
@@ -111,7 +118,8 @@ record Ids are missing and reads them all in one call per object, outside the
 transaction. When the daily API allowance is nearly used up
 (`api_reserve_percent`), these lookups stop: updates to rows that exist are
 still applied, no half-filled rows are created, and a re-read of the object is
-queued for when the allowance has recovered.
+queued for when the allowance has recovered. For an object that was never loaded
+that re-read is dropped; its `bootstrap` reads those rows.
 
 ## The nightly reconcile
 
@@ -119,8 +127,8 @@ CDC is reliable, but not everything changes through it (formula fields, some
 system updates, field access granted later). Every `reconcile_interval_hours`
 (default 24) the repairer re-reads rows whose `SystemModstamp` falls in the last
 `reconcile_window_hours` (default 26) and applies them through the same version
-guard. `sfsync reconcile --since 3d` does the same on demand. Only loaded
-objects are reconciled (see above), and a window with more than
+guard. `sfsync reconcile --since 3d` does the same on demand, for the
+objects you name (all configured ones without `--object`). The scheduled run only covers loaded objects (see above), and a window with more than
 `bulk_threshold_rows` rows is read through the Bulk API.
 
 The time of the last scheduled run is stored in `sf_sync_state`, so restarts

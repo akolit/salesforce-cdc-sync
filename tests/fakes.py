@@ -136,9 +136,9 @@ class FakeRest(SalesforceRest):
         self.calls.append(f"fetch {sobject} {sorted(ids)}")
         return [dict(self.records[(sobject, i)]) for i in ids if (sobject, i) in self.records]
 
-    def count_modified_since(self, sobject, since):
+    def count_modified_since(self, sobject, since, include_deleted=True):
         self.calls.append(f"count {sobject} {since}")
-        return len(self._rows(sobject, since))
+        return sum(include_deleted or not r.get("IsDeleted") for r in self._rows(sobject, since))
 
     def _rows(self, sobject, since):
         return [dict(r) for (o, _), r in self.records.items() if o == sobject

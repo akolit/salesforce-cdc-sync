@@ -152,8 +152,10 @@ class Sink(ABC):
 
     def set_object_state(self, sobject: str, state: ObjectState) -> None:
         """Store the load state. Setting LIVE also makes queued re-reads of the
-        object due now (they wait while a load is running)."""
-        raise NotImplementedError(f"{type(self).__name__} does not track load state")
+        object due now (they wait while a load is running). The default stores
+        nothing, which fits the default `object_state`: every object is live, and
+        an interrupted load starts over."""
+        return None
 
     # ------------------------------------------------------------------ service state
     @abstractmethod

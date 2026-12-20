@@ -147,8 +147,9 @@ class Repairer:
         since = now - timedelta(hours=self.cfg.sync.reconcile_window_hours)
         # Only objects that had their initial load: for the others the difference
         # is the whole table, which is `bootstrap`'s job, not a nightly re-read.
-        loaded = [obj for obj in self.objects if self.is_loaded(sink, obj, recheck=True)]
-        skipped = [obj for obj in self.objects if obj not in loaded]
+        # Unknown (None) is queued as well: the job waits until the rows can be counted.
+        skipped = [obj for obj in self.objects if self.is_loaded(sink, obj, recheck=True) is False]
+        loaded = [obj for obj in self.objects if obj not in skipped]
         with sink.transaction():
             for obj in loaded:
                 sink.enqueue_repair(obj, since, "scheduled reconcile")
@@ -160,18 +161,20 @@ class Repairer:
                         ", ".join(skipped))
         return True
 
-    def is_loaded(self, sink: Sink, sobject: str, recheck: bool = False) -> bool:
-        """True once the object had its initial load. An object without a stored
-        state is checked by row counts, at most every six hours (one API call),
-        or right away when `recheck` is set."""
+    def is_loaded(self, sink: Sink, sobject: str, recheck: bool = False) -> bool | None:
+        """True once the object had its initial load, None if that could not be
+        found out. An object without a stored state is checked by row counts (one
+        API call); "not loaded" is remembered for six hours unless `recheck` is set."""
         state = sink.object_state(sobject)
         if state is not None:
             return state.state == LIVE
         now = time.monotonic()
         if not recheck and now < self._recognise_after.get(sobject, 0):
             return False
-        self._recognise_after[sobject] = now + 6 * 3600
-        return recognise_loaded(self.rest, sink, sobject)
+        loaded = recognise_loaded(self.rest, sink, sobject, count_deleted=self.cfg.sync.delete_mode != "hard")
+        if loaded is False:  # only a real answer is remembered, never a failed count
+            self._recognise_after[sobject] = now + 6 * 3600
+        return loaded
 
     def run_job(self, sink: Sink, sobject: str, since: datetime | None, attempts: int, generation: int) -> None:
         state = sink.object_state(sobject)
@@ -179,16 +182,20 @@ class Repairer:
             # `bootstrap` queues its own catch-up and makes waiting jobs due when it ends.
             sink.fail_repair(sobject, "waiting for the initial load to finish", attempts)
             return
-        if state is None and not self.is_loaded(sink, sobject):
+        if self.rest.api_low(self.cfg.sync.api_reserve_percent):
+            sink.fail_repair(sobject, f"API allowance low ({self.rest.api_used} of {self.rest.api_max} used); "
+                                      "waiting for it to recover", attempts)
+            return
+        loaded = True if state is not None else self.is_loaded(sink, sobject)
+        if loaded is None:
+            sink.fail_repair(sobject, "could not count rows in Salesforce to tell whether the object was loaded", attempts)
+            return
+        if not loaded:
             sink.finish_repair(sobject, generation)
             if sobject not in self._told_unloaded:
                 self._told_unloaded.add(sobject)
                 log.warning("re-read of %s dropped: the object has no initial load yet, so there is nothing "
                             "to repair (run `sfsync bootstrap --object %s`)", sobject, sobject)
-            return
-        if self.rest.api_low(self.cfg.sync.api_reserve_percent):
-            sink.fail_repair(sobject, f"API allowance low ({self.rest.api_used} of {self.rest.api_max} used); "
-                                      "waiting for it to recover", attempts)
             return
         try:
             n = resync_object(self.rest, sink, sobject, since, self.cfg.sync)

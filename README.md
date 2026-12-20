@@ -19,7 +19,9 @@ target; the target is a plug-in, so other databases can be added
   replay) never loses or corrupts data.
 * **Self-healing**: gap events, overflow events, diff-encoded text fields and
   outages longer than the 72-hour retention are repaired automatically through
-  the REST API, plus a nightly reconcile as a safety net.
+  the REST API, plus a nightly reconcile of every loaded object as a safety net.
+* **Large initial loads**: big objects are loaded through the Bulk API 2.0, and
+  an interrupted load resumes where it stopped.
 * **Zero schema work**: tables and columns are created from Salesforce
   `describe`; new fields become new columns.
 * **Small**: one Python process, no Kafka, no middleware. Runs in Docker, on a
@@ -37,6 +39,7 @@ target; the target is a plug-in, so other databases can be added
 * [Configure](#configure)
 * [Commands](#commands)
 * [Going live](#going-live)
+* [Upgrading](#upgrading)
 * [Tables](#tables)
 * [Limits it consumes](#limits-it-consumes)
 * [Gap and overflow handling](#gap-and-overflow-handling)
@@ -51,7 +54,7 @@ target; the target is a plug-in, so other databases can be added
  ──────────                                ──────                                  ─────────────
  record change ─► Change Data Capture ──►  Pub/Sub API stream per topic  ──────►  one table per object
                   (events kept 72 h)       decode Avro, map to row changes        + checkpoint, same transaction
- REST API ◄──────────────────────────────  re-reads for gaps, overflows, bootstrap
+ REST and Bulk API ◄─────────────────────  re-reads for gaps, overflows, bootstrap
 ```
 
 1. Salesforce publishes a change event for every change to the objects you
@@ -63,7 +66,8 @@ target; the target is a plug-in, so other databases can be added
 4. The batch and the stream position (replay Id) commit together. After a
    restart the stream resumes from the last committed position.
 5. When an event cannot carry the data (gap or overflow events, more than 72
-   hours of downtime), the record or object is re-read through the REST API.
+   hours of downtime), the record or object is re-read through the REST API, or
+   the Bulk API when there are many rows.
 
 Details: [docs/how-it-works.md](docs/how-it-works.md).
 
@@ -74,7 +78,7 @@ Details: [docs/how-it-works.md](docs/how-it-works.md).
 | **Salesforce** | Enterprise, Performance, Unlimited or Developer edition (API access). Change Data Capture is included; see [limits](#limits-it-consumes) for volumes |
 | **A Salesforce admin** | For a one-time setup: integration user, External Client App, CDC object selection |
 | **Python 3.11+** | Or Docker |
-| **A target database** | PostgreSQL 12+ (tested on 16). The user needs `CREATE` on the database (to create the schema) or on an existing schema |
+| **A target database** | PostgreSQL 12+ (tested on 16). The user needs `CREATE` on the database (to create the schema) or on an existing schema, and `TEMP` on the database (granted to everyone by default) |
 | **Network** | Outbound HTTPS to your My Domain (`*.my.salesforce.com`) and outbound TCP **7443** to `api.pubsub.salesforce.com`. Nothing inbound |
 
 ## Salesforce setup
@@ -211,7 +215,7 @@ All commands take `--config path/to/config.yaml` (default `config.yaml`) and
 | `sfsync check` | Logs in, checks each topic can be subscribed, downloads its schema, lists object fields missing from the events (usually field access), checks the target |
 | `sfsync init-db` | Creates the schema and service tables (`run` and `bootstrap` also do this) |
 | `sfsync run` | Streams all topics until stopped (SIGTERM/Ctrl-C). Takes a lock per topic, so a second copy waits as a hot standby |
-| `sfsync bootstrap --object Account` / `--all` | Loads every existing row (deleted ones too) and marks the object as loaded. Objects above `sync.bulk_threshold_rows` go through the Bulk API 2.0; an interrupted load resumes where it stopped when you run the command again. `--restart` starts over, `--rest` forces the REST query API, `--mark-loaded` only records that a table already holds every row |
+| `sfsync bootstrap --object Account` / `--all` | Loads every existing row (deleted ones too) and marks the object as loaded. Objects above `sync.bulk_threshold_rows` go through the Bulk API 2.0; an interrupted Bulk API load resumes where it stopped when you run the command again (objects already loaded are loaded again, so name the remaining ones with `--object`). `--restart` starts over, `--rest` forces the REST query API, `--mark-loaded` only records that a table already holds every row |
 | `sfsync reconcile --since 26h` | Re-reads rows modified in the window (`30m`, `26h`, `3d` or an ISO timestamp) and fixes any drift |
 
 ## Going live
@@ -229,17 +233,35 @@ queueing a re-read of everything modified since it began.
 
 **Load each object before you rely on its table.** Until an object has been
 loaded, its table only holds the rows that events touched, and the scheduled
-reconcile and other re-reads skip it: the difference to Salesforce is the whole
+reconcile and other queued re-reads skip it: the difference to Salesforce is the whole
 table, which is the bootstrap's job (the log says so, with the row counts).
 `sf_object_state` shows which objects are loaded. A table that already holds
 every row (loaded by an earlier version, or a small object the events filled)
-is recognised by comparing row counts and marked as loaded by itself. Run **one active copy per
-topic** (extra copies just wait on the lock). Use Docker's `restart: always` or
+is recognised by comparing row counts and marked as loaded by itself.
+
+Run **one active copy per topic** (extra copies just wait on the lock). Use Docker's `restart: always` or
 systemd `Restart=always`: the process exits non-zero when something it cannot
 recover from happens.
 
 Sandbox and production need separate configs and separate target schemas or
 databases: replay Ids are only valid in the org that issued them.
+
+## Upgrading
+
+Install the new version and restart `sfsync run`: new service tables are created
+at startup, and the stream resumes from its checkpoint. What changed is in
+[CHANGELOG.md](CHANGELOG.md).
+
+Coming from a version without `sf_object_state`: an object is marked as loaded
+by itself if its table holds at least 98% of the rows in Salesforce. **The
+nightly reconcile and other queued re-reads stop for every other object** until you
+run `sfsync bootstrap --object <name>`; its stream keeps running. Look for "has
+not been loaded" in the log. If the table is complete but was not recognised,
+record it with `sfsync bootstrap --object <name> --mark-loaded`. When the rows
+cannot be counted ("could not count rows" in the log), re-reads wait instead of
+being skipped. The check runs when a re-read of the object is due,
+so objects can be missing from `sf_object_state` until the first scheduled
+reconcile after the upgrade.
 
 ## Tables
 
@@ -260,7 +282,7 @@ Service tables in the same schema:
 | Table | Purpose |
 | --- | --- |
 | `sf_sync_checkpoint` | One row per topic: replay Id, time of the last event, event count, last update |
-| `sf_repair_queue` | Pending whole-object re-reads (overflow, expired position, dead letters, scheduled reconcile) |
+| `sf_repair_queue` | Pending whole-object re-reads (overflow, expired position, dead letters, scheduled reconcile, catch-up after a load, lookups skipped on a low API allowance) |
 | `sf_dead_letter` | Events that kept failing. Should stay empty: alert on any row |
 | `sf_object_state` | One row per loaded object: `loading` or `live`, rows loaded, and where an interrupted load resumes. No row means the object was never loaded |
 | `sf_sync_state` | Small service state, e.g. `last_scheduled_reconcile` |
@@ -302,8 +324,10 @@ for rows the mirror has not seen.
 sfsync reads the org's usage from the `Sforce-Limit-Info` header of every REST
 response. When less than `sync.api_reserve_percent` (default 10) of the daily
 requests is left, it stops looking up unseen rows and holds back queued
-re-reads; the skipped rows are re-read once the allowance has recovered. Rows
-already in the mirror keep following the stream throughout.
+re-reads. The skipped rows are re-read once the allowance has recovered, if the
+object is loaded; otherwise `bootstrap` brings them in. Commands you start
+yourself (`bootstrap`, `reconcile`) and re-reads of gap and diff records are not
+held back. Rows already in the mirror keep following the stream throughout.
 
 Other limits worth knowing:
 
@@ -325,7 +349,10 @@ Other limits worth knowing:
 | Replay Id rejected | Down more than 72 hours, or sandbox refreshed | Re-subscribes from the latest event and re-reads every object of the topic since the last checkpoint |
 
 Re-reads are queued in `sf_repair_queue` in the same transaction as the
-checkpoint, so a crash never loses one; failures back off up to an hour.
+checkpoint, so a crash never loses one; failures back off up to an hour. A
+re-read waits while the object is being loaded, the API allowance is low or the
+rows of an unmarked object cannot be counted, and
+is dropped if the object was never loaded: run `sfsync bootstrap` for it.
 Details and the full failure table: [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Monitoring
@@ -336,7 +363,10 @@ alerts:
 * `now() - updated_at` in `sf_sync_checkpoint` above 15 minutes: the stream is
   stuck (keepalives refresh it every ~270 s even when idle).
 * Any row in `sf_dead_letter`.
-* Rows in `sf_repair_queue` with `attempts > 3`.
+* Rows in `sf_repair_queue` with `attempts > 3`. Waiting for a running load,
+  the API allowance or a row count also counts as an attempt; `last_error` says which.
+* Objects of your topics that are missing from `sf_object_state` (never loaded),
+  or `loading` for longer than the load should take (interrupted).
 * Event delivery usage near the allocation (Salesforce side).
 
 ## Known limitations
@@ -352,6 +382,10 @@ alerts:
   `sfsync check` after any permission change.
 * **An object that was never loaded is not reconciled.** Its table holds only
   rows that events touched until `sfsync bootstrap` has run for it.
+* **Row counts decide whether an unmarked object counts as loaded.** With
+  `delete_mode: soft`, rows long purged from Salesforce still count in the
+  mirror, so a never-loaded object with many deletes can be taken for loaded. Run
+  `sfsync bootstrap` for every object to be sure.
 * **The Bulk API load reads one result page at a time.** A very large object
   takes hours; it can be interrupted and resumed, and Salesforce keeps the
   result of a query job for a limited time (start again with `--restart` if the
