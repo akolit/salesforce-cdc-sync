@@ -29,8 +29,11 @@ def world(dsn, schema):
     repairer = Repairer(cfg, rest, types, ["Account"], poll_seconds=0.2)
     repairer.start()
     conn = psycopg.connect(dsn, autocommit=True)
+    from sfsync.sinks.base import LIVE, ObjectState
     from sfsync.sinks.postgres import PostgresSink
-    PostgresSink(conn, schema, cfg.table_for, types).init_base()
+    sink = PostgresSink(conn, schema, cfg.table_for, types)
+    sink.init_base()
+    sink.set_object_state("Account", ObjectState(LIVE))  # as after `sfsync bootstrap`
     subs = []
 
     def start():

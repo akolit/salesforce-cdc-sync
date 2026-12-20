@@ -84,6 +84,13 @@ class SyncConfig:
     poison_after_seconds: int = 600  # ... and only once it has been failing this long
     reconcile_interval_hours: float = 24  # 0 disables the built-in scheduled reconcile
     reconcile_window_hours: float = 26
+    # Re-reads of more rows than this go through the Bulk API 2.0 instead of the
+    # REST query API (0 = never use the Bulk API).
+    bulk_threshold_rows: int = 50_000
+    bulk_page_rows: int = 50_000  # rows per Bulk API result download
+    # Stop looking up unseen rows through REST when less than this share of the
+    # org's daily API requests is left (0 = no guard).
+    api_reserve_percent: float = 10
     stall_timeout_seconds: int = 900  # reconnect if the server sends nothing (not even a keepalive) this long
     tables: dict[str, str] = field(default_factory=dict)  # object -> table name override
 

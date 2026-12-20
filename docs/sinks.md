@@ -61,6 +61,8 @@ class MySQLSink(Sink):
     load_checkpoint / save_checkpoint
     enqueue_repair / next_repair / finish_repair / fail_repair
     dead_letter / log_event (optional)
+    existing_ids / count_rows                      # optional: batch lookups of unseen rows
+    object_state / set_object_state                # optional: load state per object
 ```
 
 Useful pieces to reuse from `sfsync/sinks/postgres.py`: `convert()` (Avro/JSON

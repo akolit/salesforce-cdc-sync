@@ -11,3 +11,7 @@ SELECT id, created_at, entity, record_ids, left(error, 200) AS error FROM salesf
 
 -- Re-reads waiting or failing (attempts > 0 means it is retrying with backoff).
 SELECT sobject, since, reason, attempts, next_attempt_at, left(last_error, 200) AS last_error FROM salesforce.sf_repair_queue;
+
+-- Load state per object. An object of your topics that is missing here was never loaded:
+-- run `sfsync bootstrap --object <name>`. "loading" for a long time means an interrupted load.
+SELECT sobject, state, rows, started_at, loaded_at, updated_at FROM salesforce.sf_object_state ORDER BY sobject;
