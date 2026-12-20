@@ -79,13 +79,49 @@ Failures (e.g. API limit reached) back off exponentially up to one hour.
 | Field deleted or access removed in Salesforce | Refreshes `describe` and retries the read without it |
 | A subscriber thread dies | The process exits with code 1 so Docker/systemd restarts it |
 
+## Initial load and load state
+
+`sfsync bootstrap` loads every row of an object. It first counts the rows: up to
+`bulk_threshold_rows` it pages through the REST query API, above that it starts
+a Bulk API 2.0 query job and downloads the result as CSV, 50,000 rows per call.
+Each chunk is copied into a temporary table and merged with one statement under
+the usual version guard, and the position in the result is stored with it, so
+an interrupted load resumes from the last complete page.
+
+Each object has a state in `sf_object_state`:
+
+| State | Meaning | Re-reads (reconcile, overflow, catch-up) |
+| --- | --- | --- |
+| no row | Never loaded: the table holds only rows that events touched | Skipped, with a warning that names the row counts |
+| `loading` | A bootstrap is running or was interrupted | Wait until it is done |
+| `live` | Every row was loaded | Run |
+
+A bootstrap ends by queueing a re-read of everything modified since shortly
+before it began, which picks up changes made while it ran. An object without a
+state whose table already holds at least 98% of the rows in Salesforce is
+marked `live` automatically (checked with one `COUNT()` call when a re-read is
+due, at most every six hours).
+
+## Rows the mirror has not seen
+
+An `UPDATE` event carries only the changed fields. When it refers to a record
+that has no row yet, sfsync reads the whole record through REST so the row is
+complete. Before a batch is applied it asks the database which of the batch's
+record Ids are missing and reads them all in one call per object, outside the
+transaction. When the daily API allowance is nearly used up
+(`api_reserve_percent`), these lookups stop: updates to rows that exist are
+still applied, no half-filled rows are created, and a re-read of the object is
+queued for when the allowance has recovered.
+
 ## The nightly reconcile
 
 CDC is reliable, but not everything changes through it (formula fields, some
 system updates, field access granted later). Every `reconcile_interval_hours`
 (default 24) the repairer re-reads rows whose `SystemModstamp` falls in the last
 `reconcile_window_hours` (default 26) and applies them through the same version
-guard. `sfsync reconcile --since 3d` does the same on demand.
+guard. `sfsync reconcile --since 3d` does the same on demand. Only loaded
+objects are reconciled (see above), and a window with more than
+`bulk_threshold_rows` rows is read through the Bulk API.
 
 The time of the last scheduled run is stored in `sf_sync_state`, so restarts
 and a host going to sleep do not reset the schedule. On the very first start

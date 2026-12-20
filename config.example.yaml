@@ -26,6 +26,8 @@ sync:
   overflow_lookback_seconds: 300
   reconcile_interval_hours: 24            # built-in scheduled reconcile (0 = off; then schedule `sfsync reconcile`)
   reconcile_window_hours: 26
+  bulk_threshold_rows: 50000              # reads of more rows than this use the Bulk API 2.0 (0 = always REST)
+  api_reserve_percent: 10                 # keep this share of the daily API requests free (0 = no guard)
   poison_after_failures: 5                # a batch failing this often...
   poison_after_seconds: 600               # ...for this long is retried event by event; failures go to sf_dead_letter
   stall_timeout_seconds: 900              # reconnect if the server sends nothing (not even a keepalive) this long

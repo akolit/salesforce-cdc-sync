@@ -7,6 +7,7 @@ import pytest
 
 from sfsync.config import Config, SalesforceConfig, SyncConfig, TargetConfig, TopicConfig
 from sfsync.processor import RawEvent, Repairer, SchemaCache, TopicProcessor, TypeCache, resync_object
+from sfsync.sinks.base import LIVE, ObjectState
 from sfsync.sinks.postgres import PostgresSink
 
 from .fakes import FakeRest, account_schema, encode, header, rid
@@ -31,6 +32,7 @@ def env(dsn, schema):
     conn = psycopg.connect(dsn, autocommit=True)
     sink = PostgresSink(conn, schema, cfg.table_for, TypeCache(rest))
     sink.init_base()
+    sink.set_object_state("Account", ObjectState(LIVE))  # as after `sfsync bootstrap`
     schemas = {"s1": account_schema()}
     cache = SchemaCache(lambda sid: __import__("json").dumps(schemas[sid]))
     rep = QueueRepairer()

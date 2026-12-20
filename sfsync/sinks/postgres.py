@@ -26,9 +26,11 @@ import psycopg
 from psycopg import sql
 
 from ..changes import DELETE, UPSERT, ChangeOp
-from .base import Sink, TopicLock, TypeLookup
+from .base import LIVE, ObjectState, Sink, TopicLock, TypeLookup
 
 log = logging.getLogger(__name__)
+
+STAGE_MIN_ROWS = 50  # re-read pages at least this large are merged in one statement
 
 SYSTEM_COLUMNS = ("id", "_sf_deleted", "_sf_version_ts", "_sf_replay_id", "_sf_synced_at")
 
@@ -80,8 +82,10 @@ def convert(value: Any, pg_type: str) -> Any:
     if pg_type == "numeric":
         return Decimal(str(value))
     if pg_type == "bigint":
-        return int(value)
+        return int(Decimal(value)) if isinstance(value, str) else int(value)
     if pg_type == "boolean":
+        if isinstance(value, str):  # CSV values from the Bulk API
+            return value.strip().lower() == "true"
         return bool(value)
     if isinstance(value, (dict, list)):
         return json.dumps(value)
@@ -184,6 +188,17 @@ class PostgresSink(Sink):
                 CREATE TABLE IF NOT EXISTS {}.sf_sync_state (
                     key         text PRIMARY KEY,
                     value       timestamptz NOT NULL,
+                    updated_at  timestamptz NOT NULL DEFAULT now()
+                )""").format(sql.Identifier(self.schema)))
+            self.conn.execute(sql.SQL("""
+                CREATE TABLE IF NOT EXISTS {}.sf_object_state (
+                    sobject     text PRIMARY KEY,
+                    state       text NOT NULL,          -- loading | live; no row = never loaded
+                    job_id      text,                   -- Bulk API job of a load in progress
+                    locator     text,                   -- where that load resumes
+                    rows        bigint NOT NULL DEFAULT 0,
+                    started_at  timestamptz,
+                    loaded_at   timestamptz,
                     updated_at  timestamptz NOT NULL DEFAULT now()
                 )""").format(sql.Identifier(self.schema)))
             self.conn.execute(sql.SQL(  # tables created by earlier versions
@@ -296,20 +311,69 @@ class PostgresSink(Sink):
                     sample[k] = v
         types = self.ensure_columns(sobject, table, sample)
         n = 0
+        staged: dict[str, tuple[dict[str, Any], datetime | None, bool]] = {}
+        # Whole pages of a re-read go through one COPY and one merge statement.
+        # Only when every record carries the same fields: a merge writes them all.
+        stage = (floor_ts is None and len(records) >= STAGE_MIN_ROWS
+                 and all(r.keys() == records[0].keys() for r in records))
         for r in records:
             version = convert(r.get("SystemModstamp"), "timestamptz")
             values = {f: convert(v, types[f]) for f, v in r.items() if f.lower() not in SYSTEM_COLUMNS}
             if floor_ts is not None:
                 version = max(v for v in (version, floor_ts) if v is not None)
-            if self.delete_mode == "hard" and r.get("IsDeleted"):
+            deleted = convert(r.get("IsDeleted"), "boolean") or False
+            if self.delete_mode == "hard" and deleted:
                 # queryAll also returns recycle-bin rows: in hard mode they must not come back.
                 self._delete(table, r["Id"], version, None)
                 n += 1
                 continue
-            res = self._upsert(table, r["Id"], values, version, None, deleted=bool(r.get("IsDeleted")),
-                               rest=floor_ts is None)
+            if stage:
+                staged[r["Id"]] = (values, version, deleted)
+                continue
+            res = self._upsert(table, r["Id"], values, version, None, deleted=deleted, rest=floor_ts is None)
             n += res is not None
+        if staged:
+            n += self._upsert_staged(table, staged)
         return n
+
+    def _upsert_staged(self, table: str, rows: dict[str, tuple[dict[str, Any], datetime | None, bool]]) -> int:
+        """Bulk form of a REST upsert: COPY the rows into a temporary table, then
+        merge them with the same version guard as the row-by-row path."""
+        cols = [c.lower() for c in next(iter(rows.values()))[0]]
+        stage_cols = ["id", *cols, "_sf_deleted", "_sf_version_ts"]
+        stage = sql.Identifier("_sfsync_stage")
+        idents = sql.SQL(", ").join(sql.Identifier(c) for c in stage_cols)
+        updates, guard = self._conflict(cols, rest=True)
+        with self.conn.transaction(), self.conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS pg_temp.{}").format(stage))
+            cur.execute(sql.SQL("CREATE TEMP TABLE {} ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA").format(
+                stage, idents, self._tbl(table)))
+            with cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(stage, idents)) as copy:
+                for rid, (values, version, deleted) in rows.items():
+                    copy.write_row([rid, *values.values(), deleted, version])
+            cur.execute(sql.SQL(
+                "INSERT INTO {} AS t ({}, _sf_replay_id, _sf_synced_at) SELECT {}, NULL, now() FROM {} "
+                "ON CONFLICT (id) DO UPDATE SET {} WHERE {}").format(
+                self._tbl(table), idents, idents, stage, sql.SQL(", ").join(updates), guard))
+            return cur.rowcount
+
+    def existing_ids(self, sobject: str, ids: list[str]) -> set[str]:
+        table = self.table_for(sobject)
+        if not ids:
+            return set()
+        if not self._load_columns(table):
+            self._columns.pop(table, None)  # do not cache "no such table"
+            return set()
+        rows = self.conn.execute(sql.SQL("SELECT id FROM {} WHERE id = ANY(%s)").format(self._tbl(table)),
+                                 (list(ids),)).fetchall()
+        return {r[0] for r in rows}
+
+    def count_rows(self, sobject: str) -> int | None:
+        table = self.table_for(sobject)
+        if not self._load_columns(table):
+            self._columns.pop(table, None)
+            return 0
+        return self.conn.execute(sql.SQL("SELECT count(*) FROM {}").format(self._tbl(table))).fetchone()[0]
 
     def mark_missing_deleted(self, sobject: str, ids: list[str], version_ts: datetime | None) -> None:
         table = self.ensure_table(sobject)
@@ -321,7 +385,23 @@ class PostgresSink(Sink):
         cols = [c.lower() for c in values]
         all_cols = ["id", *cols, "_sf_deleted", "_sf_version_ts", "_sf_replay_id", "_sf_synced_at"]
         params = [rid, *values.values(), deleted, version, replay_id]
-        updates = [sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in cols]
+        updates, guard = self._conflict(cols, rest)
+        q = sql.SQL("INSERT INTO {} AS t ({}) VALUES ({}, now()) ON CONFLICT (id) DO UPDATE SET {} "
+                    "WHERE {} RETURNING (xmax = 0)").format(
+            self._tbl(table),
+            sql.SQL(", ").join(sql.Identifier(c) for c in all_cols),
+            sql.SQL(", ").join(sql.Placeholder() * len(params)),
+            sql.SQL(", ").join(updates),
+            guard,
+        )
+        row = self.conn.execute(q, params).fetchone()
+        return None if row is None else bool(row[0])
+
+    @staticmethod
+    def _conflict(cols: list[str], rest: bool) -> tuple[list[sql.Composable], sql.SQL]:
+        """SET list and version guard of the upsert, shared by the single-row and staged forms."""
+        updates: list[sql.Composable] = [
+            sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in cols]
         updates.append(sql.SQL("_sf_deleted = EXCLUDED._sf_deleted"))
         updates.append(sql.SQL("_sf_replay_id = EXCLUDED._sf_replay_id"))
         updates.append(sql.SQL("_sf_synced_at = now()"))
@@ -339,16 +419,7 @@ class PostgresSink(Sink):
             updates.append(sql.SQL("_sf_version_ts = EXCLUDED._sf_version_ts"))
             guard = sql.SQL("t._sf_version_ts IS NULL OR EXCLUDED._sf_version_ts IS NULL "
                             "OR t._sf_version_ts <= EXCLUDED._sf_version_ts")
-        q = sql.SQL("INSERT INTO {} AS t ({}) VALUES ({}, now()) ON CONFLICT (id) DO UPDATE SET {} "
-                    "WHERE {} RETURNING (xmax = 0)").format(
-            self._tbl(table),
-            sql.SQL(", ").join(sql.Identifier(c) for c in all_cols),
-            sql.SQL(", ").join(sql.Placeholder() * len(params)),
-            sql.SQL(", ").join(updates),
-            guard,
-        )
-        row = self.conn.execute(q, params).fetchone()
-        return None if row is None else bool(row[0])
+        return updates, guard
 
     def _delete(self, table: str, rid: str, version: datetime | None, replay_id: bytes | None) -> None:
         guard = sql.SQL("(_sf_version_ts IS NULL OR %s::timestamptz IS NULL OR _sf_version_ts <= %s)")
@@ -412,6 +483,26 @@ class PostgresSink(Sink):
             "UPDATE {}.sf_repair_queue SET attempts = attempts + 1, last_error = %s, "
             "next_attempt_at = now() + make_interval(secs => %s) WHERE sobject = %s"
         ).format(sql.Identifier(self.schema)), (error[:2000], delay, sobject))
+
+    # ------------------------------------------------------------------ load state
+    def object_state(self, sobject: str) -> ObjectState | None:
+        row = self.conn.execute(sql.SQL(
+            "SELECT state, job_id, locator, rows, started_at, loaded_at FROM {}.sf_object_state WHERE sobject = %s"
+        ).format(sql.Identifier(self.schema)), (sobject,)).fetchone()
+        return None if row is None else ObjectState(*row)
+
+    def set_object_state(self, sobject: str, state: ObjectState) -> None:
+        self.conn.execute(sql.SQL("""
+            INSERT INTO {}.sf_object_state (sobject, state, job_id, locator, rows, started_at, loaded_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (sobject) DO UPDATE SET state = EXCLUDED.state, job_id = EXCLUDED.job_id,
+                locator = EXCLUDED.locator, rows = EXCLUDED.rows, started_at = EXCLUDED.started_at,
+                loaded_at = EXCLUDED.loaded_at, updated_at = now()""").format(sql.Identifier(self.schema)),
+            (sobject, state.state, state.job_id, state.locator, state.rows, state.started_at, state.loaded_at))
+        if state.state == LIVE:  # re-reads that waited for the load can run now
+            self.conn.execute(sql.SQL(
+                "UPDATE {}.sf_repair_queue SET next_attempt_at = now(), attempts = 0 WHERE sobject = %s"
+            ).format(sql.Identifier(self.schema)), (sobject,))
 
     def get_state(self, key: str) -> datetime | None:
         row = self.conn.execute(sql.SQL("SELECT value FROM {}.sf_sync_state WHERE key = %s").format(

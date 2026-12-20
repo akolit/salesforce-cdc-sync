@@ -4,7 +4,8 @@
   discover    show which change events this org publishes (CDC and platform events)
   check       verify login, topic access, event schemas and the database
   run         stream events into the target until stopped
-  bootstrap   load every row of one or more objects (initial load / rebuild)
+  bootstrap   load every row of one or more objects (initial load / rebuild);
+              large objects go through the Bulk API and an interrupted load resumes
   reconcile   re-read rows modified recently and fix any drift
 """
 from __future__ import annotations
@@ -19,7 +20,8 @@ from datetime import datetime, timedelta, timezone
 
 from . import config as config_mod
 from .auth import Session
-from .processor import TypeCache, open_sink, resync_object
+from .loader import bootstrap_object, resync_object
+from .processor import TypeCache, open_sink
 from .rest import SKIP_TYPES, SalesforceRest
 
 log = logging.getLogger("sfsync")
@@ -74,6 +76,8 @@ def cmd_run(cfg, args) -> int:
 
 
 def cmd_bootstrap(cfg, args) -> int:
+    from .sinks.base import LIVE, ObjectState
+
     _, rest, _, sink = _context(cfg)
     sink.init_base()
     objects = _all_objects(cfg) if args.all else args.object
@@ -81,8 +85,16 @@ def cmd_bootstrap(cfg, args) -> int:
         print("name objects with --object, or use --all", file=sys.stderr)
         return 2
     for obj in objects:
-        n = resync_object(rest, sink, obj, None)
-        print(f"{obj}: {n} rows loaded")
+        if args.mark_loaded:
+            # For tables loaded before load states existed, or filled some other way.
+            sink.set_object_state(obj, ObjectState(LIVE, rows=sink.count_rows(obj) or 0,
+                                                   loaded_at=datetime.now(timezone.utc)))
+            print(f"{obj}: marked as loaded")
+            continue
+        n = bootstrap_object(rest, sink, obj, cfg.sync, restart=args.restart, force_rest=args.rest,
+                             progress=lambda msg: print(msg, flush=True))
+        print(f"{obj}: {n:,} rows loaded. A re-read of the changes made during the load is queued; "
+              "`sfsync run` picks it up.", flush=True)
     return 0
 
 
@@ -90,7 +102,7 @@ def cmd_reconcile(cfg, args) -> int:
     _, rest, _, sink = _context(cfg)
     since = _parse_since(args.since)
     for obj in args.object or _all_objects(cfg):
-        n = resync_object(rest, sink, obj, since)
+        n = resync_object(rest, sink, obj, since, cfg.sync)
         print(f"{obj}: {n} rows re-read since {since.isoformat()}")
     return 0
 
@@ -204,6 +216,10 @@ def main(argv: list[str] | None = None) -> int:
     b = sub.add_parser("bootstrap")
     b.add_argument("--object", action="append", default=[])
     b.add_argument("--all", action="store_true")
+    b.add_argument("--restart", action="store_true", help="start again instead of resuming an interrupted load")
+    b.add_argument("--rest", action="store_true", help="always use the REST query API, never the Bulk API")
+    b.add_argument("--mark-loaded", action="store_true",
+                   help="do not load anything: record that the table already holds every row")
     r = sub.add_parser("reconcile")
     r.add_argument("--since", default="26h", help="e.g. 26h, 3d, or an ISO timestamp")
     r.add_argument("--object", action="append", default=[])

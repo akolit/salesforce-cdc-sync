@@ -190,6 +190,9 @@ topics:
 | `sync.reconcile_interval_hours` / `reconcile_window_hours` | `24` / `26` | Built-in scheduled re-read of recently modified rows |
 | `sync.overflow_lookback_seconds` | `300` | Safety margin for overflow and catch-up re-reads |
 | `sync.poison_after_failures` / `poison_after_seconds` | `5` / `600` | When a failing batch is split and bad events dead-lettered |
+| `sync.bulk_threshold_rows` | `50000` | Reads of more rows than this use the Bulk API 2.0 (`0` = always REST) |
+| `sync.bulk_page_rows` | `50000` | Rows per Bulk API result download |
+| `sync.api_reserve_percent` | `10` | Stop REST lookups of unseen rows, and hold back re-reads, when less than this share of the daily API requests is left (`0` = off) |
 | `sync.stall_timeout_seconds` | `900` | Reconnect if the server sends nothing at all for this long |
 | `sync.tables` | `{}` | Table name overrides, e.g. `{Account: accounts}` |
 | `topics[].objects` | derived | Objects on a custom channel (required for custom channels) |
@@ -208,7 +211,7 @@ All commands take `--config path/to/config.yaml` (default `config.yaml`) and
 | `sfsync check` | Logs in, checks each topic can be subscribed, downloads its schema, lists object fields missing from the events (usually field access), checks the target |
 | `sfsync init-db` | Creates the schema and service tables (`run` and `bootstrap` also do this) |
 | `sfsync run` | Streams all topics until stopped (SIGTERM/Ctrl-C). Takes a lock per topic, so a second copy waits as a hot standby |
-| `sfsync bootstrap --object Account` / `--all` | Loads every existing row (deleted ones too) through REST `queryAll` |
+| `sfsync bootstrap --object Account` / `--all` | Loads every existing row (deleted ones too) and marks the object as loaded. Objects above `sync.bulk_threshold_rows` go through the Bulk API 2.0; an interrupted load resumes where it stopped when you run the command again. `--restart` starts over, `--rest` forces the REST query API, `--mark-loaded` only records that a table already holds every row |
 | `sfsync reconcile --since 26h` | Re-reads rows modified in the window (`30m`, `26h`, `3d` or an ISO timestamp) and fixes any drift |
 
 ## Going live
@@ -221,7 +224,16 @@ sfsync bootstrap --all         # 4. ...then load existing rows
 ```
 
 Starting the stream before the bootstrap means no change can slip between the
-two; the version guard makes the overlap harmless. Run **one active copy per
+two; the version guard makes the overlap harmless, and the bootstrap ends by
+queueing a re-read of everything modified since it began.
+
+**Load each object before you rely on its table.** Until an object has been
+loaded, its table only holds the rows that events touched, and the scheduled
+reconcile and other re-reads skip it: the difference to Salesforce is the whole
+table, which is the bootstrap's job (the log says so, with the row counts).
+`sf_object_state` shows which objects are loaded. A table that already holds
+every row (loaded by an earlier version, or a small object the events filled)
+is recognised by comparing row counts and marked as loaded by itself. Run **one active copy per
 topic** (extra copies just wait on the lock). Use Docker's `restart: always` or
 systemd `Restart=always`: the process exits non-zero when something it cannot
 recover from happens.
@@ -250,6 +262,7 @@ Service tables in the same schema:
 | `sf_sync_checkpoint` | One row per topic: replay Id, time of the last event, event count, last update |
 | `sf_repair_queue` | Pending whole-object re-reads (overflow, expired position, dead letters, scheduled reconcile) |
 | `sf_dead_letter` | Events that kept failing. Should stay empty: alert on any row |
+| `sf_object_state` | One row per loaded object: `loading` or `live`, rows loaded, and where an interrupted load resumes. No row means the object was never loaded |
 | `sf_sync_state` | Small service state, e.g. `last_scheduled_reconcile` |
 | `sf_event_log` | Raw events, only with `keep_event_log: true` |
 
@@ -276,10 +289,21 @@ usage with the REST `limits` resource (`DailyDeliveredPlatformEvents`). See
 [Change Data Capture Allocations](https://developer.salesforce.com/docs/platform/change-data-capture/guide/cdc-allocations.html).
 
 **2. Daily API requests (usually small).** The REST API is used for logins,
-`describe`, re-reads of gap/diff records (batched, up to 2,000 Ids per call),
-overflow and catch-up re-reads, the nightly reconcile and `bootstrap` (one call
-per 2,000 rows). Steady-state streaming uses only a handful of REST calls per
-hour. A full `bootstrap` of a 10-million-row object is ~5,000 calls.
+`describe`, re-reads of gap/diff records and of records the mirror has not seen
+yet (one call per object and batch, up to 2,000 Ids), overflow and catch-up
+re-reads and the nightly reconcile (one call per page of up to 2,000 rows).
+Reads of more than `sync.bulk_threshold_rows` rows, including `bootstrap`, use
+the Bulk API 2.0 instead: about one call per 50,000 rows, so a 10-million-row
+object is a few hundred calls. With every object loaded, steady-state streaming
+uses only a handful of REST calls per hour. An object that is streamed without
+a bootstrap costs up to one call per event batch, because updates keep arriving
+for rows the mirror has not seen.
+
+sfsync reads the org's usage from the `Sforce-Limit-Info` header of every REST
+response. When less than `sync.api_reserve_percent` (default 10) of the daily
+requests is left, it stops looking up unseen rows and holds back queued
+re-reads; the skipped rows are re-read once the allowance has recovered. Rows
+already in the mirror keep following the stream throughout.
 
 Other limits worth knowing:
 
@@ -326,9 +350,12 @@ alerts:
   in practice). The nightly reconcile picks these up, so they can be up to a day stale.
 * **Fields the integration user cannot read are silently missing.** Run
   `sfsync check` after any permission change.
-* **Large initial loads use the REST API**, not Bulk API 2.0. Objects with tens
-  of millions of rows load slowly and consume API requests; Bulk API support is
-  not built yet.
+* **An object that was never loaded is not reconciled.** Its table holds only
+  rows that events touched until `sfsync bootstrap` has run for it.
+* **The Bulk API load reads one result page at a time.** A very large object
+  takes hours; it can be interrupted and resumed, and Salesforce keeps the
+  result of a query job for a limited time (start again with `--restart` if the
+  stored job is gone; sfsync does this by itself when the job no longer exists).
 * **No column type migrations.** If a field's type changes in Salesforce, the
   affected events go to `sf_dead_letter` until the column is altered by hand.
   Deleted fields keep their column.

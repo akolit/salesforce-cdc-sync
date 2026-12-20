@@ -30,6 +30,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -41,6 +42,21 @@ if TYPE_CHECKING:
 TypeLookup = Callable[[str, str], "str | None"]  # (sobject, field) -> Salesforce type or None
 Checkpoint = tuple[bytes, "datetime | None", datetime]  # replay_id, last_event_ts, updated_at
 RepairJob = tuple[str, "datetime | None", int, int]  # sobject, since (None = all rows), attempts, generation
+
+
+LOADING, LIVE = "loading", "live"
+
+
+@dataclass
+class ObjectState:
+    """Whether an object has had its initial load. No stored state at all means
+    the object was never loaded: its table only holds rows that events touched."""
+    state: str  # LOADING while `bootstrap` runs, LIVE once every row has been loaded
+    job_id: str | None = None  # Bulk API query job of a load in progress
+    locator: str | None = None  # where that load resumes
+    rows: int = 0  # rows loaded so far
+    started_at: datetime | None = None
+    loaded_at: datetime | None = None
 
 
 class TopicLock(ABC):
@@ -117,6 +133,27 @@ class Sink(ABC):
     @abstractmethod
     def mark_missing_deleted(self, sobject: str, ids: list[str], version_ts: datetime | None) -> None:
         """Mark records that no longer exist in Salesforce as deleted."""
+
+    def existing_ids(self, sobject: str, ids: list[str]) -> set[str]:
+        """Which of these record Ids already have a row. The engine asks once per
+        batch so that it can read every unseen record in one REST call. The
+        default (all of them) falls back to one read per event."""
+        return set(ids)
+
+    def count_rows(self, sobject: str) -> int | None:
+        """Rows in the object's mirror table (deleted ones included), or None if unknown."""
+        return None
+
+    # ------------------------------------------------------------------ load state
+    def object_state(self, sobject: str) -> ObjectState | None:
+        """The object's load state, or None if it was never loaded. Sinks that do
+        not track it report every object as live."""
+        return ObjectState(LIVE)
+
+    def set_object_state(self, sobject: str, state: ObjectState) -> None:
+        """Store the load state. Setting LIVE also makes queued re-reads of the
+        object due now (they wait while a load is running)."""
+        raise NotImplementedError(f"{type(self).__name__} does not track load state")
 
     # ------------------------------------------------------------------ service state
     @abstractmethod

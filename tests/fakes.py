@@ -136,6 +136,47 @@ class FakeRest(SalesforceRest):
         self.calls.append(f"fetch {sobject} {sorted(ids)}")
         return [dict(self.records[(sobject, i)]) for i in ids if (sobject, i) in self.records]
 
+    def count_modified_since(self, sobject, since):
+        self.calls.append(f"count {sobject} {since}")
+        return len(self._rows(sobject, since))
+
+    def _rows(self, sobject, since):
+        return [dict(r) for (o, _), r in self.records.items() if o == sobject
+                and (since is None or r["SystemModstamp"] >= since.strftime("%Y-%m-%dT%H:%M:%S.000+0000"))]
+
+    # Bulk API: a job is a snapshot of the matching rows, served in pages of `bulk_page`.
+    bulk_page = 3
+
+    def bulk_create(self, sobject, since):
+        self.calls.append(f"bulk {sobject} {since}")
+        self.jobs = getattr(self, "jobs", {})
+        job_id = f"750{len(self.jobs):015d}"
+        self.jobs[job_id] = self._rows(sobject, since)
+        return job_id
+
+    def bulk_status(self, job_id):
+        return {"id": job_id, "state": "JobComplete", "numberRecordsProcessed": len(self.jobs[job_id])}
+
+    def bulk_wait(self, job_id, on_poll=None):
+        return self.bulk_status(job_id)
+
+    def bulk_results(self, sobject, job_id, locator=None, page_rows=50_000, chunk_rows=5_000):
+        rows, pos = self.jobs[job_id], int(locator or 0)
+        while True:
+            self.calls.append(f"results {job_id} {pos}")
+            page = [{k: (str(v).lower() if isinstance(v, bool) else v) for k, v in r.items()}
+                    for r in rows[pos:pos + self.bulk_page]]
+            for r in page:  # like the real client: text values, booleans converted
+                for k in r:
+                    if self.types[sobject].get(k) == "boolean" and r[k] is not None:
+                        r[k] = r[k] == "true"
+            pos += self.bulk_page
+            nxt = str(pos) if pos < len(rows) else None
+            yield page[:2], None, False  # a page arrives in chunks
+            yield page[2:], nxt, True
+            if nxt is None:
+                return
+
     def modified_since(self, sobject, since):
         self.calls.append(f"since {sobject} {since}")
         rows = [dict(r) for (o, _), r in self.records.items() if o == sobject
