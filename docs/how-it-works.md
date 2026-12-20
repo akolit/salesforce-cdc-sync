@@ -1,14 +1,9 @@
 # How it works
 
-```
-Salesforce                                   sfsync                                  Target (PostgreSQL)
-──────────                                   ──────                                  ───────────────────
-record change ──► Change Data Capture        one gRPC stream per topic                mirror table per object
-                  event bus (72 h)  ──────►  Pub/Sub API Subscribe  ──decode Avro──►  + checkpoint per topic
-                                             (flow control, 100/request)              (same transaction)
-REST API (describe, query, retrieve) ◄────── gap / overflow / bootstrap re-reads
-Bulk API 2.0 (large reads)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/how-it-works-dark.svg">
+  <img alt="Diagram: Salesforce Change Data Capture pushes events over the Pub/Sub API to sfsync, which decodes them and writes rows plus the replay checkpoint to your database in one transaction. A dashed repair path re-reads records through the REST and Bulk APIs for gaps, overflows, long outages, the nightly reconcile and bootstrap." src="images/how-it-works-light.svg">
+</picture>
 
 1. **Login** with the OAuth client credentials (or JWT) flow. The Pub/Sub API
    needs the access token, the instance URL and the org Id on every call; tokens

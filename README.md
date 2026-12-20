@@ -49,13 +49,10 @@ target; the target is a plug-in, so other databases can be added
 
 ## How it works
 
-```
- Salesforce                                sfsync                                  Your database
- ──────────                                ──────                                  ─────────────
- record change ─► Change Data Capture ──►  Pub/Sub API stream per topic  ──────►  one table per object
-                  (events kept 72 h)       decode Avro, map to row changes        + checkpoint, same transaction
- REST and Bulk API ◄─────────────────────  re-reads for gaps, overflows, bootstrap
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img alt="Diagram: Salesforce Change Data Capture pushes events over the Pub/Sub API to sfsync, which decodes them and writes rows plus the replay checkpoint to your database in one transaction. A dashed repair path re-reads records through the REST and Bulk APIs for gaps, overflows, long outages, the nightly reconcile and bootstrap." src="docs/images/how-it-works-light.svg">
+</picture>
 
 1. Salesforce publishes a change event for every change to the objects you
    select for CDC.
